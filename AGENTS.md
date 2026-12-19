@@ -1,5 +1,33 @@
 # AGENTS.md
 
+## Maintaining this fork
+
+This is a maintained fork of the community Google Workspace CLI (`gws`).
+The `gws-tools` branch starts at `v0.22.5` (`705fb0ec`). Use it as the base
+for our changes. The upstream instructions below still apply.
+
+- `origin` points to [mep-um/gws-cli](https://github.com/mep-um/gws-cli).
+  Target this fork for branches and pull requests unless asked to contribute upstream.
+- `upstream` points to [googleworkspace/cli](https://github.com/googleworkspace/cli).
+  To evaluate an upgrade, fetch the tags, review changes since the last base,
+  and test the proposed update on a separate branch before merging it.
+- Build in the checkout. Keep the installed CLI and existing sign-ins intact.
+  Treat installation, signing, Keychain changes, and live account access as
+  separate actions requiring explicit approval.
+
+### Tasks work
+
+The first goal is reliable, on-demand reads for one explicitly selected
+account. Verify account identity before listing tasks. Distinguish a complete
+empty result from a blocked or partial scan, and report unread lists.
+Keep credentials and token caches unchanged on read failures.
+
+Use synthetic profiles, fake credentials, and mocked Google responses for
+automated tests. Keep private data, keys, tokens, and real response bodies out
+of source control, fixtures, and logs. Verify native access with a disposable
+item and an actual read by the intended executable before using a saved
+account. An access-list entry alone does not establish that a read works.
+
 ## Project Overview
 
 `gws` is a Rust CLI tool for interacting with Google Workspace APIs. It dynamically generates its command surface at runtime by parsing Google Discovery Service JSON documents.
