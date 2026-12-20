@@ -1921,6 +1921,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn token_cache_path_is_in_config_dir() {
         let path = token_cache_path();
         assert!(path.ends_with("token_cache.json"));

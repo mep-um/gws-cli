@@ -16,7 +16,7 @@ The existing `--page-all` option follows continuation tokens for one API method
 call and emits one JSON record per page. Its default page cap is ten, so a
 response with a continuation token after page ten is not a complete read. It
 does not coordinate task-list discovery with a separate paginated task request
-for each list. The current helper set contains no consolidated Tasks reader.
+for each list. The `tasks +open` helper handles that orchestration.
 The existing helpers are documented in
 [`src/helpers/README.md`](../../crates/google-workspace-cli/src/helpers/README.md).
 
@@ -55,10 +55,16 @@ Linux. Status, export and setup previews skip that maintenance and leave the
 key cache for a later login untouched. Token caches use scopes as their
 lookup key within a profile.
 
-## Proposed Tasks work
+## Reading open tasks
 
-The current command surface is schema-driven. A consolidated read would need to
-orchestrate account verification, list discovery, and task retrieval across
-pages. The design remains open. See the [Tasks proposal](proposals/tasks.md)
-and [credential-preservation proposal](proposals/credential-preservation.md)
-for candidate behavior and unresolved choices.
+The [Tasks helper](../../crates/google-workspace-cli/src/helpers/tasks.rs)
+runs alongside the Discovery commands. Normal service startup can still
+fetch or cache the Discovery document. The helper's dry run stops before
+credential loading, identity verification and task retrieval.
+
+The helper verifies the expected account before accessing Tasks. It follows
+continuation tokens for [list discovery](https://developers.google.com/workspace/tasks/reference/rest/v1/tasklists/list)
+and independently for each list's tasks. A read scoped to one list does
+not establish anything about other lists. See the
+[decisions](decisions/README.md) for the limits of a complete result and
+the differences between this read and ordinary token storage.

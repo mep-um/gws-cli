@@ -38,10 +38,78 @@ const PROXY_ENV_VARS: &[&str] = &[
 #[derive(Debug, Deserialize)]
 struct TokenResponse {
     access_token: String,
-    #[allow(dead_code)]
     expires_in: u64,
-    #[allow(dead_code)]
     token_type: String,
+}
+
+fn refresh_request(
+    client: &reqwest::Client,
+    client_id: &str,
+    client_secret: &str,
+    refresh_token: &str,
+) -> reqwest::RequestBuilder {
+    let params = [
+        ("client_id", client_id),
+        ("client_secret", client_secret),
+        ("refresh_token", refresh_token),
+        ("grant_type", "refresh_token"),
+    ];
+
+    client
+        .post("https://oauth2.googleapis.com/token")
+        .form(&params)
+}
+
+/// Obtain one user token without opening token storage or maintaining saved keys.
+pub(crate) async fn read_only_token<F, Fut>(
+    client: &reqwest::Client,
+    send: F,
+) -> Result<String, crate::error::GwsError>
+where
+    F: FnOnce(reqwest::RequestBuilder) -> Fut,
+    Fut: std::future::Future<Output = Option<serde_json::Value>>,
+{
+    use crate::error::GwsError;
+    if let Ok(token) = std::env::var("GOOGLE_WORKSPACE_CLI_TOKEN") {
+        if !token.is_empty() {
+            return Ok(token);
+        }
+    }
+    let file = std::env::var("GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE").ok();
+    let dir = crate::auth_commands::config_dir();
+    let creds = load_credentials(
+        file.as_deref(),
+        &dir.join("credentials.enc"),
+        &dir.join("credentials.json"),
+        LoadMode::ReadOnly,
+    )
+    .await
+    .map_err(|_| {
+        GwsError::Auth(
+            "Tasks read blocked. Cannot load user credentials or access their encryption key."
+                .into(),
+        )
+    })?;
+    let Credential::AuthorizedUser(secret) = creds else {
+        return Err(GwsError::Auth(
+            "Tasks read blocked. Use user credentials instead of a service account.".into(),
+        ));
+    };
+    send(refresh_request(
+        client,
+        &secret.client_id,
+        &secret.client_secret,
+        &secret.refresh_token,
+    ))
+    .await
+    .and_then(|value| serde_json::from_value::<TokenResponse>(value).ok())
+    .filter(|response| {
+        response.expires_in > 0
+            && response.token_type.eq_ignore_ascii_case("bearer")
+            && !response.access_token.trim().is_empty()
+    })
+    .map(|response| response.access_token)
+    .ok_or_else(|| GwsError::Auth("Tasks read blocked. Cannot refresh the access token.".into()))
 }
 
 /// Refresh an access token using reqwest (supports HTTP proxy via environment variables).
@@ -52,16 +120,7 @@ async fn refresh_token_with_reqwest(
     refresh_token: &str,
 ) -> anyhow::Result<String> {
     let client = crate::client::shared_client().map_err(anyhow::Error::from)?;
-    let params = [
-        ("client_id", client_id),
-        ("client_secret", client_secret),
-        ("refresh_token", refresh_token),
-        ("grant_type", "refresh_token"),
-    ];
-
-    let response = client
-        .post("https://oauth2.googleapis.com/token")
-        .form(&params)
+    let response = refresh_request(&client, client_id, client_secret, refresh_token)
         .send()
         .await
         .context("Failed to send token refresh request")?;
@@ -337,6 +396,20 @@ async fn load_credentials_inner(
     enc_path: &std::path::Path,
     default_path: &std::path::Path,
 ) -> anyhow::Result<Credential> {
+    load_credentials(env_file, enc_path, default_path, LoadMode::Normal).await
+}
+
+enum LoadMode {
+    Normal,
+    ReadOnly,
+}
+
+async fn load_credentials(
+    env_file: Option<&str>,
+    enc_path: &std::path::Path,
+    default_path: &std::path::Path,
+    mode: LoadMode,
+) -> anyhow::Result<Credential> {
     // 1. Explicit env var — plaintext file (User or Service Account)
     if let Some(path) = env_file {
         let p = PathBuf::from(path);
@@ -361,6 +434,13 @@ async fn load_credentials_inner(
     };
     match enc_path.symlink_metadata() {
         Ok(_) => {
+            if matches!(mode, LoadMode::ReadOnly) {
+                let content = credential_store::preview_credentials(enc_path)
+                    .map_err(|_| encrypted_error())?;
+                return parse_credential_file(enc_path, &content)
+                    .await
+                    .map_err(|_| encrypted_error());
+            }
             let loaded = credential_store::load_encrypted_from_path(enc_path)
                 .map_err(|_| encrypted_error())?;
             let credential = parse_credential_file(enc_path, &loaded.content)
@@ -418,21 +498,21 @@ async fn load_credentials_inner(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::Write;
     use tempfile::NamedTempFile;
 
     /// RAII guard that saves the current value of an environment variable and
     /// restores it when dropped. This ensures cleanup even if a test panics.
-    struct EnvVarGuard {
+    pub(crate) struct EnvVarGuard {
         name: String,
         original: Option<std::ffi::OsString>,
     }
 
     impl EnvVarGuard {
         /// Save the current value of `name`, then set it to `value`.
-        fn set(name: &str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+        pub(crate) fn set(name: &str, value: impl AsRef<std::ffi::OsStr>) -> Self {
             let original = std::env::var_os(name);
             std::env::set_var(name, value);
             Self {
@@ -442,7 +522,7 @@ mod tests {
         }
 
         /// Save the current value of `name`, then remove it.
-        fn remove(name: &str) -> Self {
+        pub(crate) fn remove(name: &str) -> Self {
             let original = std::env::var_os(name);
             std::env::remove_var(name);
             Self {

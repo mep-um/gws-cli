@@ -7,13 +7,13 @@ CLI, open Tasks work, proposed behavior, test evidence, and upstream maintenance
 - [Open problems](TODO.md) records user-visible concerns.
 - [Tasks experiments](experiments/tasks.md) separates reported measurements
   from questions that still need evidence.
-- [Tasks proposal](proposals/tasks.md) and
+- [Decisions](decisions/README.md) explains the shared authentication
+  policy and the account and storage guarantees for `tasks +open`.
+- The [Tasks proposal](proposals/tasks.md) and
   [credential preservation proposal](proposals/credential-preservation.md)
-  describe unapproved behavior.
-- [Decisions](decisions/README.md) explains why authentication stops when
-  encrypted credentials cannot be loaded.
-- [Testing](TESTING.md) distinguishes inherited CI from planned and separately
-  authorized evidence.
+  preserve the alternatives considered during design.
+- [Testing](TESTING.md) covers fork CI, isolated local checks and the
+  separate approvals needed for native and live tests.
 - [Upstream maintenance](UPSTREAM.md) records branch relationships,
   contribution paths, and inherited workflow limits.
 

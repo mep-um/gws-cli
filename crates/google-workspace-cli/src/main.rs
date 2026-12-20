@@ -54,6 +54,10 @@ async fn main() {
     logging::init_logging();
 
     if let Err(err) = run().await {
+        if let Some((report, code)) = helpers::tasks::incomplete_report(&err) {
+            println!("{report:#}");
+            std::process::exit(code);
+        }
         print_error_json(&err);
         std::process::exit(err.exit_code());
     }

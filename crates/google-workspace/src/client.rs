@@ -24,7 +24,8 @@ const MAX_RETRIES: u32 = 3;
 const MAX_RETRY_DELAY_SECS: u64 = 60;
 const CONNECT_TIMEOUT_SECS: u64 = 10;
 
-fn build_client_inner() -> Result<reqwest::Client, String> {
+/// Standard Google API headers and connection timeout for customized clients.
+pub fn client_builder() -> reqwest::ClientBuilder {
     let mut headers = HeaderMap::new();
     let name = env!("CARGO_PKG_NAME");
     let version = env!("CARGO_PKG_VERSION");
@@ -38,6 +39,10 @@ fn build_client_inner() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .default_headers(headers)
         .connect_timeout(std::time::Duration::from_secs(CONNECT_TIMEOUT_SECS))
+}
+
+fn build_client_inner() -> Result<reqwest::Client, String> {
+    client_builder()
         .build()
         .map_err(|e| format!("Failed to build HTTP client: {e}"))
 }

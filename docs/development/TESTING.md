@@ -1,7 +1,8 @@
 # Testing
 
-This guide separates checks already inherited from upstream from evidence that
-future Tasks work still needs. No new Tasks test results are claimed here.
+Use isolated profiles for workspace tests and CLI checks. The sections below
+describe what these checks cover and which claims require separate native
+or live verification.
 
 ## Fork checks
 
@@ -129,21 +130,35 @@ use a mock keyring. On macOS arm64, formatting, strict Clippy, the offline
 build and all 786 workspace tests passed. These checks do not establish
 native access or verify state after token refresh or a later API failure.
 
-## Synthetic Tasks coverage to add
+## Synthetic Tasks checks
 
-Use synthetic profiles, fake credentials and mocked identity and Tasks
-responses. Verify that a missing or mismatched identity stops the read
-before the first Tasks request.
+The [Tasks tests](../../crates/google-workspace-cli/src/helpers/tasks.rs)
+inspect requests before transmission and supply synthetic responses. Check
+the order of requests and the bearer token on each one. A failed identity
+check must leave the recorded Tasks request count at zero. Include assigned
+work and pagination at both levels, including a later page failure and a
+repeated continuation token. Verify that the configured quota project
+reaches each Tasks page and stays out of identity and refresh requests.
 
-Exercise pagination during list discovery and within each list. Include a
-remaining token at the page cap, a later page failure, an unreadable list,
-an assigned task, a malformed response and a valid empty collection. Check
-that only a complete scan can report no open work.
+Compare a valid empty collection with a malformed page. Put valid entries
+on either side of a malformed item and check that both survive in the
+incomplete report. Verify that a list failure identifies the unread list
+and a discovery failure leaves the set of lists unknown. A valid list ID
+must remain visible even when its title is missing. Compare credentials,
+keys and both caches before and after refresh, verification and page failures.
 
-Credential tests should observe credential files, encryption keys, and token
-caches before and after authentication and API failures. A successful tool
-exit alone does not show that the account was verified, all pages were read,
-or stored state was preserved.
+For CLI checks, seed a disposable Discovery cache with a synthetic Tasks
+document and block external connections. Check help, account and list
+validation, the all-list and single-list dry runs and an existing raw method.
+Inspect the JSON, exit code and profile contents together.
+
+At `6f25686`, formatting, strict Clippy, the offline build and all 796
+workspace tests passed on macOS. Eleven CLI checks covered the cases above,
+unsupported output and sanitization options, unreadable encrypted credentials
+and an invalid bearer token. File contents, modes and modification times
+were unchanged. The incomplete report and its exit code were checked in
+Rust tests with synthetic data. The CLI checks did not exercise a live
+or partially successful scan.
 
 ## Native and live evidence
 
@@ -156,5 +171,6 @@ Live Google requests require their own approval. Use an isolated test profile
 and report whether account verification and the read succeeded. Keep account
 identifiers and real responses out of test records.
 
-The inherited non-main skill-generation workflow can make requests to Google
-while generating skills. Review its behavior before triggering it.
+Generating skills can contact Google. The fork skips the automatic job
+on guarded branches. Check [workflow triggers](UPSTREAM.md) before pushing
+an older branch or running the generator.

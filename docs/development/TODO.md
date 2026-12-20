@@ -1,20 +1,10 @@
 # Open problems with Google Tasks
 
-People asking what open work they have may not get a complete answer tied to
-the intended account. The current CLI exposes Tasks API methods, while a
-consolidated read across lists and pages remains an open problem.
-
 ## Request latency is not yet explained
 
 Some proxy-routed Google requests have been reported as slow. Available
 observations do not isolate proxy, connection, token, or API time, and do not
 identify a cause.
-
-## Reading multiple lists repeats startup work
-
-The observed workflow starts the CLI once for each list. In that run, each
-invocation refreshed an access token. Authentication work therefore repeated
-across lists even when requests succeeded.
 
 ## A saved sign-in may not be available to a reader
 
@@ -23,31 +13,23 @@ unspecific authentication error. A later attempt reported denial from the
 credential store. The reason remains unknown. These observations are recorded
 separately in the [experiment notes](experiments/tasks.md).
 
-## Results can belong to the wrong account
+## Cached tokens can belong to the wrong account
 
 A successful read from a different signed-in account can still look valid and
 mislead the person who asked. This risk is tracked in
 [upstream issue 780](https://github.com/googleworkspace/cli/issues/780).
 
-## An incomplete read can still change cached tokens
+## Independent API calls can change cached tokens
 
 Token refresh can update a shared cache before a later Tasks request fails.
 Other commands using that profile can see changed state even when the person
 received no usable result.
 
-## Assigned work can be omitted
+## Standup summaries can omit work or report a misleading zero
 
-The [`gws-tasks` skill](../../skills/gws-tasks/SKILL.md) notes that tasks
-assigned from Docs and Chat Spaces are omitted by default. A person checking
-for all open work may therefore miss assigned items.
-
-## Incomplete or malformed results can look empty
-
-Task lists and tasks can each have multiple pages. A later page failure or an
-unreadable list can leave a plausible but incomplete result. A malformed
-response can also look like a legitimate empty response. People cannot tell
-whether a zero count means no tasks, a partial result, a blocked read, or lists
-that could not be checked.
+The existing `workflow +standup-report` reads one page of the default list.
+Work on other lists or later pages and assigned tasks can be missing. The
+summary can also show zero when the request fails or the response is malformed.
 
 ## Upgrades may affect native credential access
 

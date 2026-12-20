@@ -1,11 +1,12 @@
 # Preserve state after credential loading
 
-**Draft proposal for Tasks reads**
+**Historical proposal.** The [Tasks decision](../decisions/README.md)
+records the chosen approach.
 
 The [shared loader decision](../decisions/README.md) covers failures while
 loading encrypted credentials. Once credentials load successfully, token
 refresh can update the cache before identity verification or a Tasks request
-fails. How to preserve state across that longer operation remains open.
+fails. This raised the question of how to preserve state across the read.
 
 ## Account verification
 

@@ -1,6 +1,7 @@
 # Read open tasks on demand
 
-**Draft proposal**
+**Historical proposal.** See the [decisions](../decisions/README.md) for
+the selected approach and the [README](../../../README.md) for usage.
 
 The goal is a current view of open tasks for an explicitly selected account and,
 when requested, one list. The existing Tasks API commands remain the baseline.
@@ -37,9 +38,6 @@ token provider or HTTP client with the other invocations, and may repeat token
 work. The reported timing does not show how much of the cost comes from
 Discovery, process startup, authentication, or the API.
 
-The implementation, output shape, selection interface and retry behavior are
-open decisions. The [shared loader decision](../decisions/README.md) applies
-before a Tasks read begins. The [experiment notes](../experiments/tasks.md)
-record the observations and questions that should inform those choices. The
-[testing guide](../TESTING.md) lists synthetic coverage to add before relying
-on a result.
+The [experiment notes](../experiments/tasks.md) record the observations
+behind these alternatives. The [testing guide](../TESTING.md) separates
+synthetic checks from native access and live account tests.
