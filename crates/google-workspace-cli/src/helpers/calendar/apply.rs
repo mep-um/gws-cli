@@ -18,6 +18,7 @@ use crate::{
     auth,
     error::GwsError,
     helpers::{modelarmor::SanitizeConfig, read::*, search},
+    safety::{self, CalendarDeletes},
     validate::encode_path_segment,
 };
 use chrono::DateTime;
@@ -235,17 +236,18 @@ pub(crate) async fn handle(args: &ArgMatches, sanitize: &SanitizeConfig) -> Resu
         );
         return Ok(());
     }
-    crate::safety::calendar_batch(
+    let deletes = safety::calendar_batch(
         calendar,
         ops.len(),
         ops.iter().filter(|op| op.send_updates != "none").count(),
+        ops.iter().filter(|op| op.op == "delete").count(),
         args.get_flag("non-interactive"),
     )?;
     let client = read_client(request_timeout(args))?;
     let token = verified_token(&client, &Google, account, args.get_flag("non-interactive")).await?;
     let quota = auth::get_quota_project();
     let mut s = Session::new(&client, &Google, &token, quota.as_deref());
-    let report = execute(&mut s, calendar, &ops).await;
+    let report = execute(&mut s, calendar, &ops, deletes).await?;
     if report["status"] != "complete" {
         return Err(GwsError::Other(IncompleteRead(report).into()));
     }
@@ -297,16 +299,42 @@ async fn outcome(
     }
 }
 
+// An unrestricted events.get omits the attendees array for a guest-free event.
+// A recurring event may have exceptions or inherit guests from its series.
+fn guest_free_single(event: &Value) -> bool {
+    matches!(event["status"].as_str(), Some("confirmed" | "tentative"))
+        && matches!(
+            event.get("attendeesOmitted"),
+            None | Some(Value::Bool(false))
+        )
+        && matches!(
+            event.get("guestsCanSeeOtherGuests"),
+            None | Some(Value::Bool(true))
+        )
+        && event
+            .get("attendees")
+            .is_none_or(|a| a.as_array().is_some_and(Vec::is_empty))
+}
+
 async fn preflight(
     s: &mut Session<'_, impl Transport>,
     base: &str,
     ops: &[Operation],
+    deletes: CalendarDeletes,
 ) -> Vec<Response> {
     let targets: Vec<_> = ops.iter().filter(|op| op.op != "insert").collect();
     let mut pages = vec![];
     for chunk in targets.chunks(batch::BATCH_SIZE) {
         let request = |client: &reqwest::Client, index: usize| {
-            client.get(chunk[index].url(base)).query(&[("fields","id,etag,status,recurrence,recurringEventId,originalStartTime,summary,location,description")])
+            let op = chunk[index];
+            let fields = if op.op == "delete"
+                && matches!(deletes, CalendarDeletes::InspectGuests { .. })
+            {
+                "id,etag,status,recurrence,recurringEventId,originalStartTime,attendees(responseStatus),attendeesOmitted,guestsCanSeeOtherGuests"
+            } else {
+                "id,etag,status,recurrence,recurringEventId,originalStartTime,summary,location,description"
+            };
+            client.get(op.url(base)).query(&[("fields", fields)])
         };
         if chunk.len() == 1 {
             pages.push(s.get(request(s.client, 0)).await);
@@ -322,7 +350,12 @@ async fn preflight(
     pages
 }
 
-async fn execute(s: &mut Session<'_, impl Transport>, calendar: &str, ops: &[Operation]) -> Value {
+async fn execute(
+    s: &mut Session<'_, impl Transport>,
+    calendar: &str,
+    ops: &[Operation],
+    deletes: CalendarDeletes,
+) -> Result<Value, GwsError> {
     let base = format!("{BASE}/calendars/{}/events", encode_path_segment(calendar));
     let mut results: Vec<_> = ops
         .iter()
@@ -333,7 +366,8 @@ async fn execute(s: &mut Session<'_, impl Transport>, calendar: &str, ops: &[Ope
     let mut dependent = false;
     let mut unresolved = false;
     // Resolve every recurrence relationship before any batch can mutate a series.
-    let mut current_events = preflight(s, &base, ops).await.into_iter();
+    let mut current_events = preflight(s, &base, ops, deletes).await.into_iter();
+    let mut risky_deletes = 0;
     for (index, op) in ops.iter().enumerate() {
         if op.op == "insert" {
             pending.push((index, op.part(&base, None)));
@@ -345,6 +379,12 @@ async fn execute(s: &mut Session<'_, impl Transport>, calendar: &str, ops: &[Ope
                 .map(|(target, parent)| (event, target, parent))
         });
         unresolved |= relationship.is_err();
+        if op.op == "delete"
+            && matches!(deletes, CalendarDeletes::InspectGuests { .. })
+            && !matches!(relationship, Ok((event, "single", _)) if op.target == "single" && guest_free_single(event))
+        {
+            risky_deletes += 1;
+        }
         let preflight = relationship.and_then(|(event, target, parent)| {
             if parent.is_some_and(|parent| ids.contains(&parent.to_ascii_lowercase())) {
                 dependent = true;
@@ -372,7 +412,12 @@ async fn execute(s: &mut Session<'_, impl Transport>, calendar: &str, ops: &[Ope
             true
         });
     }
-    if !dependent {
+    if !dependent && s.stop_reason.is_none() {
+        if let CalendarDeletes::InspectGuests { non_interactive } = deletes {
+            if risky_deletes > 0 && !pending.is_empty() {
+                safety::approve_guest_deletes(calendar, ops.len(), risky_deletes, non_interactive)?;
+            }
+        }
         for chunk in pending.chunks(batch::BATCH_SIZE) {
             if s.stop_reason.is_some() {
                 break;
@@ -406,7 +451,9 @@ async fn execute(s: &mut Session<'_, impl Transport>, calendar: &str, ops: &[Ope
     } else {
         "blocked"
     };
-    json!({"status":status,"calendarId":calendar,"operations":results,"batchError":s.batch_error})
+    Ok(
+        json!({"status":status,"calendarId":calendar,"operations":results,"batchError":s.batch_error}),
+    )
 }
 
 #[cfg(test)]
@@ -470,9 +517,24 @@ mod tests {
             }
         }
         async fn run(&self, ops: Value) -> Value {
+            self.run_with_policy(ops, CalendarDeletes::Cleared)
+                .await
+                .unwrap()
+        }
+        async fn run_with_policy(
+            &self,
+            ops: Value,
+            deletes: CalendarDeletes,
+        ) -> Result<Value, GwsError> {
             let client = read_client(None).unwrap();
             let mut s = Session::new(&client, self, "synthetic", None);
-            let report = execute(&mut s, "primary", &parse(&ops.to_string()).unwrap()).await;
+            let report = execute(
+                &mut s,
+                "primary",
+                &parse(&ops.to_string()).unwrap(),
+                deletes,
+            )
+            .await;
             assert!(self.pages.lock().unwrap().is_empty());
             assert!(self.batches.lock().unwrap().is_empty());
             report
@@ -507,6 +569,149 @@ mod tests {
         }
         text.push_str("--b--\r\n");
         Ok(("multipart/mixed; boundary=b".into(), text.into_bytes()))
+    }
+
+    const PROTECTED: CalendarDeletes = CalendarDeletes::InspectGuests {
+        non_interactive: true,
+    };
+
+    fn quiet_delete() -> Value {
+        json!({"op":"delete","id":"b","target":"single","sendUpdates":"none"})
+    }
+
+    #[tokio::test]
+    async fn quiet_guest_free_deletes_use_the_inspected_version() {
+        for visibility in [
+            json!({}),
+            json!({"attendees":[],"attendeesOmitted":false,"guestsCanSeeOtherGuests":true}),
+        ] {
+            let mut patched = event("a");
+            patched["etag"] = json!("\"patch-version\"");
+            let mut single = event("b");
+            single["etag"] = json!("\"delete-version\"");
+            single["status"] = json!("confirmed");
+            single
+                .as_object_mut()
+                .unwrap()
+                .extend(visibility.as_object().unwrap().clone());
+            let mock = Mock::new(
+                vec![],
+                vec![
+                    reply(&[(1, 200, single), (0, 200, patched)]),
+                    reply(&[
+                        (0, 200, json!({"id":"a","summary":"new"})),
+                        (1, 204, Value::Null),
+                    ]),
+                ],
+            );
+            let report = mock
+                .run_with_policy(json!([patch("a"), quiet_delete()]), PROTECTED)
+                .await
+                .unwrap();
+            assert_eq!(report["status"], "complete");
+            assert!(!report.to_string().contains("attendees"));
+            let sent = mock.sent.lock().unwrap();
+            let get = sent[0]
+                .lines()
+                .find(|line| line.starts_with("GET ") && line.contains("/events/b?"))
+                .unwrap();
+            for field in [
+                "attendees",
+                "responseStatus",
+                "attendeesOmitted",
+                "guestsCanSeeOtherGuests",
+            ] {
+                assert!(get.contains(field));
+            }
+            assert!(!get.contains("maxAttendees"));
+            assert!(!get.contains("email"));
+            assert_eq!(sent[0].matches("attendeesOmitted").count(), 1);
+            for (method, id, version) in [
+                ("PATCH", "a", "patch-version"),
+                ("DELETE", "b", "delete-version"),
+            ] {
+                assert!(sent[1].contains(&format!(
+                    "{method} /calendar/v3/calendars/primary/events/{id}?sendUpdates=none HTTP/1.1\r\nIf-Match: \"{version}\"\r\n"
+                )));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_delete_preflight_preserves_report_without_approval_or_writes() {
+        let mock = Mock::new(
+            vec![],
+            vec![reply(&[(1, 401, json!({})), (0, 200, event("a"))])],
+        );
+        let report = mock
+            .run_with_policy(json!([patch("a"), quiet_delete()]), PROTECTED)
+            .await
+            .unwrap();
+        assert_eq!(report["status"], "blocked");
+        assert_eq!(report["operations"][0]["outcome"], "not sent");
+        assert_eq!(report["operations"][1]["outcome"], REJECTED);
+        let sent = mock.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].matches("GET ").count(), 2);
+    }
+
+    #[tokio::test]
+    async fn guest_or_uncertain_delete_stops_the_whole_quiet_batch() {
+        for (target, details) in [
+            (
+                "single",
+                json!({"attendees":[{"responseStatus":"accepted"}]}),
+            ),
+            ("single", json!({"attendees":null})),
+            ("single", json!({"attendeesOmitted":true})),
+            ("single", json!({"attendeesOmitted":"false"})),
+            ("single", json!({"guestsCanSeeOtherGuests":false})),
+            ("single", json!({"guestsCanSeeOtherGuests":null})),
+            ("single", json!({"status":null})),
+            ("series", json!({"recurrence":["RRULE:FREQ=DAILY"]})),
+            ("instance", json!({"recurringEventId":"root"})),
+        ] {
+            let mut op = quiet_delete();
+            op["target"] = json!(target);
+            let mut current = event("b");
+            current["status"] = json!("confirmed");
+            current
+                .as_object_mut()
+                .unwrap()
+                .extend(details.as_object().unwrap().clone());
+            let mock = Mock::new(
+                vec![],
+                vec![reply(&[(1, 200, current), (0, 200, event("a"))])],
+            );
+            let err = mock
+                .run_with_policy(json!([patch("a"), op]), PROTECTED)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("interactive approval"), "{err}");
+            assert!(!err.to_string().contains("accepted"));
+            let sent = mock.sent.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].matches("GET ").count(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn cleared_deletes_do_not_prompt_again_or_request_guest_details() {
+        let mock = Mock::new(
+            vec![],
+            vec![
+                reply(&[(0, 200, event("a")), (1, 200, event("b"))]),
+                reply(&[
+                    (0, 200, json!({"id":"a","summary":"new"})),
+                    (1, 204, Value::Null),
+                ]),
+            ],
+        );
+        assert_eq!(
+            mock.run(json!([patch("a"), quiet_delete()])).await["status"],
+            "complete"
+        );
+        assert!(!mock.sent.lock().unwrap()[0].contains("attendees"));
     }
 
     #[tokio::test]

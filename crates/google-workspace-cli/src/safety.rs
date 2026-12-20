@@ -87,7 +87,11 @@ fn classify(id: &str, params: &Map<String, Value>, body: &Value) -> Action {
         | "drive.drives.delete"
         | "drive.teamdrives.delete"
         | "drive.revisions.delete" => Block,
-        s if s.starts_with("calendar.acl.") => Block,
+        "calendar.acl.insert"
+        | "calendar.acl.delete"
+        | "calendar.acl.patch"
+        | "calendar.acl.update" => Block,
+        "calendar.events.delete" => Confirm("delete an event that may have guests"),
         "gmail.users.messages.send" | "gmail.users.drafts.send" => Confirm("send email"),
         "people.people.batchDeleteContacts" => Confirm("delete contacts"),
         "people.contactGroups.delete"
@@ -104,7 +108,6 @@ fn classify(id: &str, params: &Map<String, Value>, body: &Value) -> Action {
         "calendar.events.insert"
         | "calendar.events.patch"
         | "calendar.events.update"
-        | "calendar.events.delete"
         | "calendar.events.move"
         | "calendar.events.import"
         | "calendar.events.quickAdd" => {
@@ -306,24 +309,58 @@ pub(crate) fn check(
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum CalendarDeletes {
+    Cleared,
+    InspectGuests { non_interactive: bool },
+}
+
 pub(crate) fn calendar_batch(
     calendar: &str,
     total: usize,
     notifying: usize,
+    deletes: usize,
+    non_interactive: bool,
+) -> Result<CalendarDeletes, GwsError> {
+    if !enabled(&auth_commands::config_dir())? {
+        return Ok(CalendarDeletes::Cleared);
+    }
+    if notifying == 0 {
+        return Ok(CalendarDeletes::InspectGuests { non_interactive });
+    }
+    // Obtain one approval for the entire invocation before authentication.
+    let reason = if deletes > 0 {
+        "send event updates and delete events that may have guests"
+    } else {
+        "send event updates"
+    };
+    approve(
+        "workflow +calendar-apply",
+        reason,
+        &format!(
+            "calendarId={} operations={total} notifying={notifying} deletes={deletes}",
+            label(calendar)
+        ),
+        non_interactive,
+    )?;
+    Ok(CalendarDeletes::Cleared)
+}
+
+pub(crate) fn approve_guest_deletes(
+    calendar: &str,
+    total: usize,
+    risky_deletes: usize,
     non_interactive: bool,
 ) -> Result<(), GwsError> {
-    if enabled(&auth_commands::config_dir())? && notifying > 0 {
-        approve(
-            "workflow +calendar-apply",
-            "send event updates",
-            &format!(
-                "calendarId={} operations={total} notifying={notifying}",
-                label(calendar)
-            ),
-            non_interactive,
-        )?;
-    }
-    Ok(())
+    approve(
+        "workflow +calendar-apply",
+        "delete events that may have guests",
+        &format!(
+            "calendarId={} operations={total} possibleGuestDeletes={risky_deletes}",
+            label(calendar)
+        ),
+        non_interactive,
+    )
 }
 
 #[cfg(test)]
@@ -372,6 +409,7 @@ mod tests {
             assert_eq!(classify(id, &Map::new(), &Value::Null), Block, "{id}");
         }
         for id in [
+            "calendar.acl.watch",
             "tasks.tasklists.delete",
             "tasks.tasks.delete",
             "gmail.users.messages.trash",
@@ -426,6 +464,8 @@ mod tests {
             classify("calendar.events.insert", &Map::new(), &json!({})),
             Allow
         );
+        confirm("calendar.events.delete", quiet.clone(), Value::Null);
+        confirm("calendar.events.delete", json!({}), Value::Null);
         confirm(patch, quiet.clone(), json!({"attendees":[]}));
         confirm("calendar.events.insert", quiet, json!({"attendees":[{}]}));
         confirm(
