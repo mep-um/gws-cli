@@ -71,8 +71,35 @@ The manifest warnings remained.
 
 The [baseline authentication tests](https://github.com/googleworkspace/cli/blob/v0.22.5/crates/google-workspace-cli/src/auth.rs)
 include two cases that expect deletion of unreadable encrypted credentials.
-One also expects fallback to plaintext. See the
-[credential preservation proposal](proposals/credential-preservation.md).
+One also expects fallback to plaintext. The fork replaces both expectations
+under the [shared loader decision](decisions/README.md).
+
+## Encrypted credential loading
+
+At `5935e99`, running `gws tasks tasklists list --dry-run` with a cached
+synthetic Discovery document, the file backend, damaged `credentials.enc`,
+two token caches and no key returned success. It removed all three files
+and created a new key. Use a disposable profile even for a dry run.
+
+At `1ce7454`, the same command returned exit code 2 and a JSON `authError`.
+A malformed key, invalid ciphertext with a valid key, a dangling credential
+symlink and encrypted invalid JSON also stopped authentication. The file
+contents, modes and modification times stayed unchanged.
+
+The dry run succeeded with a valid encrypted sign-in and cached token, with
+an explicit token, and with no encrypted entry. Explicit logout removed both
+synthetic credential files and both token caches. In a separate run, logout
+also removed a dangling credential symlink. With no refresh token or project
+ID, `auth status` reported whether it could decrypt the credentials with a
+present or missing key. Both status checks left the profile unchanged.
+
+The [loader tests](../../crates/google-workspace-cli/src/auth.rs) use
+separate keys for each encrypted fixture. A shared process key can hide
+a missing key or make the result depend on which test ran first.
+[Credential store tests](../../crates/google-workspace-cli/src/credential_store.rs)
+use a mock keyring. On macOS arm64, formatting, strict Clippy, the offline
+build and all 786 workspace tests passed. These checks do not establish
+native access or verify state after token refresh or a later API failure.
 
 ## Synthetic Tasks coverage to add
 

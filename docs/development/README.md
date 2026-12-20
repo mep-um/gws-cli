@@ -10,7 +10,8 @@ CLI, open Tasks work, proposed behavior, test evidence, and upstream maintenance
 - [Tasks proposal](proposals/tasks.md) and
   [credential preservation proposal](proposals/credential-preservation.md)
   describe unapproved behavior.
-- [Decisions](decisions/README.md) is an index of accepted decisions.
+- [Decisions](decisions/README.md) explains why authentication stops when
+  encrypted credentials cannot be loaded.
 - [Testing](TESTING.md) distinguishes inherited CI from planned and separately
   authorized evidence.
 - [Upstream maintenance](UPSTREAM.md) records branch relationships,

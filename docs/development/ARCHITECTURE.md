@@ -37,12 +37,23 @@ does not show that other lists or assigned work were checked.
 
 [`auth.rs`](../../crates/google-workspace-cli/src/auth.rs) chooses a token and
 credential source. [`credential_store.rs`](../../crates/google-workspace-cli/src/credential_store.rs)
-resolves encryption keys and reads or writes encrypted credentials. The current
-credential loader attempts to remove the encrypted credential file and both
-token caches on any error loading the encrypted file, including a keyring
-access failure. It can then try plaintext credentials or Application Default
-Credentials. The [token cache](../../crates/google-workspace-cli/src/token_storage.rs)
-uses scopes as its lookup key within a profile.
+resolves encryption keys and reads or writes encrypted credentials. Explicit
+token and credential-file overrides take priority. If the encrypted entry is
+absent, the loader can try default plaintext credentials and Application
+Default Credentials. An error inspecting or loading an existing entry
+[stops authentication](decisions/README.md) and preserves stored state.
+
+Reading encrypted credentials requires an existing key. The default backend
+uses the native store on macOS and Windows. Linux also allows an existing
+file key when the keyring cannot supply one. Reading that fallback leaves
+an empty keyring untouched. The explicit file backend uses only the file.
+
+The loader reuses the key for [token storage](../../crates/google-workspace-cli/src/token_storage.rs)
+in the same process. After parsing credentials with a fresh keyring key, it
+removes the legacy key file on macOS and Windows or updates the backup on
+Linux. Status, export and setup previews skip that maintenance and leave the
+key cache for a later login untouched. Token caches use scopes as their
+lookup key within a profile.
 
 ## Proposed Tasks work
 

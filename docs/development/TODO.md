@@ -29,12 +29,11 @@ A successful read from a different signed-in account can still look valid and
 mislead the person who asked. This risk is tracked in
 [upstream issue 780](https://github.com/googleworkspace/cli/issues/780).
 
-## A read failure can affect saved credentials
+## An incomplete read can still change cached tokens
 
-[Upstream issue 886](https://github.com/googleworkspace/cli/issues/886) reports
-credential deletion in an authentication failure path. If a read failure
-removes a saved sign-in, the person may need to authenticate again and other
-workflows using that sign-in may stop.
+Token refresh can update a shared cache before a later Tasks request fails.
+Other commands using that profile can see changed state even when the person
+received no usable result.
 
 ## Assigned work can be omitted
 
