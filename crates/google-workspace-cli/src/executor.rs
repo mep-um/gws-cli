@@ -452,6 +452,14 @@ pub async fn execute_method(
         return Ok(None);
     }
 
+    crate::safety::check(
+        &doc.name,
+        method,
+        &input.params,
+        input.body.as_ref(),
+        input.is_upload,
+    )?;
+
     let mut page_token: Option<String> = None;
     let mut pages_fetched: u32 = 0;
     let mut captured_values = Vec::new();

@@ -34,6 +34,7 @@ mod helpers;
 mod logging;
 mod oauth_config;
 mod output;
+mod safety;
 mod schema;
 mod services;
 mod setup;
