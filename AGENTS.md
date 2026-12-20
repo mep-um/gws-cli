@@ -29,7 +29,7 @@ Keep `main` aligned with upstream. The upstream guidance below still applies.
 - Check related upstream issues and fixes before designing a change. Evaluate
   upgrades on a separate branch and compare behavior against the current
   base. Before pushing, check the [workflow triggers](docs/development/UPSTREAM.md).
-  Skill generation can contact Google and push generated files back to a branch.
+  Older branches may lack the guard against automatic skill generation.
 - Build in the checkout. Preserve the installed CLI and existing sign-ins.
   Installation, signing, native credential store access and live account
   access each require explicit approval.
@@ -97,8 +97,9 @@ cargo test           # Run tests
   the full PR diff for a [changeset](#changesets) and private information.
 - In the [isolated test environment](docs/development/TESTING.md), run
   `cargo fmt --all -- --check`, `cargo test` and `cargo clippy -- -D warnings`.
-  Report results and any checks that could not run. Verify which checks ran
-  on the PR itself. Inherited CI, coverage and policy workflows target `main`.
+  Report results and any checks that could not run. Verify the
+  [fork checks](.github/workflows/fork-checks.yml) on the latest PR commit.
+  Inherited CI, coverage and policy workflows target `main`.
 
 ## Changesets
 
