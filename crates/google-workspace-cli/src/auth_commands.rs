@@ -1729,11 +1729,12 @@ mod tests {
     fn logout_removes_symlinks_without_removing_targets() {
         use std::os::unix::fs::symlink;
 
-        let dir = tempfile::tempdir().unwrap();
-        let encrypted = dir.path().join("credentials.enc");
-        let plain = dir.path().join("credentials.json");
-        let target = dir.path().join("target");
-        let absent = dir.path().join("missing");
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let encrypted = dir.join("credentials.enc");
+        let plain = dir.join("credentials.json");
+        let target = dir.join("target");
+        let absent = dir.join("missing");
         std::fs::write(&target, b"keep").unwrap();
         symlink(&absent, &encrypted).unwrap();
         symlink(&target, &plain).unwrap();
@@ -1746,7 +1747,7 @@ mod tests {
         assert!(!encrypted.is_symlink());
         assert!(!plain.is_symlink());
         assert_eq!(std::fs::read(target).unwrap(), b"keep");
-        assert!(remove_logout_files(&[dir.path()]).is_err());
+        assert!(remove_logout_files(&[&dir]).is_err());
     }
 
     /// Helper to run resolve_scopes in tests (async).

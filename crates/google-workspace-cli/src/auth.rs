@@ -744,8 +744,9 @@ mod tests {
             "type": "authorized_user"
         }"#;
 
-        let dir = tempfile::tempdir().unwrap();
-        let enc_path = dir.path().join("credentials.enc");
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let enc_path = dir.join("credentials.enc");
 
         credential_store::write_test_credentials(&enc_path, json.as_bytes());
 
@@ -779,9 +780,10 @@ mod tests {
             "type": "authorized_user"
         }"#;
 
-        let dir = tempfile::tempdir().unwrap();
-        let enc_path = dir.path().join("credentials.enc");
-        let plain_path = dir.path().join("credentials.json");
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let enc_path = dir.join("credentials.enc");
+        let plain_path = dir.join("credentials.json");
 
         credential_store::write_test_credentials(&enc_path, enc_json.as_bytes());
         std::fs::write(&plain_path, plain_json).unwrap();
@@ -826,19 +828,20 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn test_load_credentials_corrupt_encrypted_preserves_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let _home = EnvVarGuard::set("HOME", dir.path());
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let _home = EnvVarGuard::set("HOME", &dir);
         let _adc = EnvVarGuard::remove("GOOGLE_APPLICATION_CREDENTIALS");
-        let enc = dir.path().join("credentials.enc");
-        let plain = dir.path().join("credentials.json");
-        let key = dir.path().join(".encryption_key");
+        let enc = dir.join("credentials.enc");
+        let plain = dir.join("credentials.json");
+        let key = dir.join(".encryption_key");
         credential_store::write_test_credentials(&enc, FALLBACK.as_bytes());
         let original_key = std::fs::read(&key).unwrap();
         let mut data = std::fs::read(&enc).unwrap();
         data[12] ^= 1;
         std::fs::write(&enc, &data).unwrap();
-        let user_cache = dir.path().join("token_cache.json");
-        let service_cache = dir.path().join("sa_token_cache.json");
+        let user_cache = dir.join("token_cache.json");
+        let service_cache = dir.join("sa_token_cache.json");
         std::fs::write(&user_cache, b"user cache").unwrap();
         std::fs::write(&service_cache, b"service cache").unwrap();
 
@@ -858,11 +861,12 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn test_load_credentials_corrupt_encrypted_blocks_fallbacks() {
-        let dir = tempfile::tempdir().unwrap();
-        let _home = EnvVarGuard::set("HOME", dir.path());
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let _home = EnvVarGuard::set("HOME", &dir);
         let _adc = EnvVarGuard::remove("GOOGLE_APPLICATION_CREDENTIALS");
-        let enc = dir.path().join("credentials.enc");
-        let plain = dir.path().join("credentials.json");
+        let enc = dir.join("credentials.enc");
+        let plain = dir.join("credentials.json");
         std::fs::write(&enc, b"bad").unwrap();
         std::fs::write(&plain, FALLBACK).unwrap();
         assert_encrypted_error(&enc, &plain).await;
@@ -872,7 +876,7 @@ mod tests {
         assert!(
             matches!(explicit, Credential::AuthorizedUser(user) if user.client_id == "fallback_id")
         );
-        let missing = dir.path().join("missing.json");
+        let missing = dir.join("missing.json");
         {
             let _adc = EnvVarGuard::set("GOOGLE_APPLICATION_CREDENTIALS", &plain);
             assert_encrypted_error(&enc, &missing).await;
@@ -880,7 +884,7 @@ mod tests {
         #[cfg(unix)]
         {
             let adc = adc_well_known_path().unwrap();
-            assert!(adc.starts_with(dir.path()));
+            assert!(adc.starts_with(&dir));
             std::fs::create_dir_all(adc.parent().unwrap()).unwrap();
             std::fs::write(&adc, FALLBACK).unwrap();
             assert_encrypted_error(&enc, &missing).await;
@@ -892,9 +896,10 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn test_load_credentials_unreadable_encrypted_entry() {
-        let dir = tempfile::tempdir().unwrap();
-        let plain = dir.path().join("credentials.json");
-        let enc = dir.path().join("credentials.enc");
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let plain = dir.join("credentials.json");
+        let enc = dir.join("credentials.enc");
         std::fs::write(&plain, FALLBACK).unwrap();
         std::fs::create_dir(&enc).unwrap();
         assert_encrypted_error(&enc, &plain).await;
@@ -902,8 +907,8 @@ mod tests {
         {
             // A regular file as parent makes inspection fail with ENOTDIR.
             assert_encrypted_error(&plain.join("credentials.enc"), &plain).await;
-            let link = dir.path().join("broken");
-            std::os::unix::fs::symlink(dir.path().join("missing"), &link).unwrap();
+            let link = dir.join("broken");
+            std::os::unix::fs::symlink(dir.join("missing"), &link).unwrap();
             assert_encrypted_error(&link, &plain).await;
             assert!(link.is_symlink());
         }
@@ -912,9 +917,10 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn test_load_credentials_invalid_encrypted_content() {
-        let dir = tempfile::tempdir().unwrap();
-        let enc = dir.path().join("credentials.enc");
-        let plain = dir.path().join("credentials.json");
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let enc = dir.join("credentials.enc");
+        let plain = dir.join("credentials.json");
         std::fs::write(&plain, FALLBACK).unwrap();
         for content in [
             b"\xff".as_slice(),

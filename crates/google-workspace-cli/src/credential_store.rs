@@ -645,8 +645,9 @@ mod tests {
 
     #[test]
     fn previews_use_the_current_fixture_key_without_sharing_a_cache() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("credentials.enc");
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let path = dir.join("credentials.enc");
         write_test_credentials(&path, b"first");
         assert_eq!(preview_credentials(&path).unwrap(), "first");
         write_test_credentials(&path, b"second");
@@ -658,8 +659,9 @@ mod tests {
         let cache = OnceLock::new();
         let key = [7u8; 32];
         let data = encrypt_with_key(b"{}", &key).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(".encryption_key");
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let path = dir.join(".encryption_key");
         let missing = MockKeyring::no_entry();
         assert!(decrypt_credentials(&data, &cache, || {
             existing_key(KeyringBackend::Keyring, &missing, &path)
@@ -673,7 +675,7 @@ mod tests {
         );
         assert!(cache.get().is_none());
 
-        let enc = dir.path().join("credentials.enc");
+        let enc = dir.join("credentials.enc");
         std::fs::write(&path, b"legacy").unwrap();
         let loaded =
             decrypt_credentials(&data, &cache, || Some((key, KeyringBackend::Keyring))).unwrap();
@@ -696,8 +698,9 @@ mod tests {
     #[test]
     fn existing_key_keeps_legacy_file_and_keyring_unchanged() {
         use base64::{engine::general_purpose::STANDARD, Engine as _};
-        let dir = tempfile::tempdir().unwrap();
-        let (file_key, path) = write_test_key(dir.path());
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let (file_key, path) = write_test_key(&dir);
         let original = std::fs::read(&path).unwrap();
         let native_key = [7u8; 32];
         let provider = MockKeyring::with_password(&STANDARD.encode(native_key));
