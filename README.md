@@ -370,6 +370,7 @@ gws calendar +agenda --today --timezone America/New_York
 gws tasks +open --account reader@example.invalid
 gws tasks +open --account reader@example.invalid --list LIST_ID
 gws tasks +open --account reader@example.invalid --dry-run
+gws tasks +open --account reader@example.invalid --non-interactive --request-timeout-secs 30
 ```
 
 Use a user access token or authorized-user credentials with
@@ -386,14 +387,31 @@ token caches untouched. A rejected token stops further requests. Normal
 Discovery startup still applies, including for `--dry-run`, which prints the
 request plan without loading credentials or contacting UserInfo or Tasks.
 
+Use `--request-timeout-secs` with a positive whole number to limit each
+HTTP attempt, including its response body. It applies to Discovery,
+refresh, UserInfo and Tasks. The existing connection timeout still applies.
+Retries, backoff, pagination and credential access can make the full read
+take longer. Omitting the option preserves the existing timeouts.
+
+For unattended reads, `--non-interactive` suppresses macOS Keychain
+interaction during the saved-key lookup. If access needs a prompt, the read
+fails. On Linux, the default backend can read an existing file key without
+contacting the keyring. Other platforms refuse native keyring lookups.
+Explicit tokens, user credential files and profiles already configured for
+file key storage work without native prompts. The option never changes
+the storage backend. If a key is unavailable, check access interactively
+with the intended executable before retrying.
+
 By default the helper reads every list and requests assigned tasks too.
 When it discovers two or more lists, it sends the first page GETs in
 multipart POSTs to `https://tasks.googleapis.com/batch`, up to 50 per batch.
 Each GET still counts toward quota. A single list and all later pages use
 individual GETs. `--list` skips list discovery and reads one ID.
 
-Within a batch, only parts returning HTTP 429 are retried, up to three
-times. The retry waits for the longest applicable delay, using numeric
+Each batch has at most four sends total. Outer HTTP 429 responses,
+connection failures and timeouts before headers share that budget with
+individual 429 parts. After a successful envelope only throttled parts
+are resent. The retry waits for the longest applicable delay, using numeric
 `Retry-After` seconds capped at 60 or a fallback of 1, 2 and 4 seconds.
 A missing or malformed part can hide a token rejection, so the helper
 stops further requests and reports incomplete results. If a part cannot
@@ -418,6 +436,33 @@ An authentication or identity failure returns `authError` (exit 2) before
 the first Tasks request. Non-JSON formats and configured Model Armor
 templates are rejected (exit 3) to preserve status and avoid sending task
 data through a separate authentication flow.
+
+#### Include Tasks in a standup report
+
+```bash
+gws workflow +standup-report
+gws workflow +standup-report --account reader@example.invalid
+```
+
+Add `--dry-run` in either mode to validate the arguments and print a local
+plan without loading credentials or making requests. Standup rejects
+configured Model Armor templates before accessing data.
+
+The default report uses ordinary authentication and reads all pages of
+the default list. Pass `--account` to verify the user and include every
+list with the same credentials and scopes as `tasks +open`. Both modes
+include assigned tasks and require Calendar read access
+(`https://www.googleapis.com/auth/calendar.readonly` or equivalent).
+One token covers both services. The meeting section retains its 25-event
+limit. Verified reports require a successful Calendar timezone and events
+read. The default mode retains its warning and empty meeting section if
+events are unavailable.
+
+An incomplete Tasks scan stops the report before Calendar. The command
+exits 1 and prints JSON with `status`, `reason` and any available task
+titles and due dates, without a `taskCount`. Use `tasks +open` for
+per-list diagnostics. Only a successful report can establish a zero count
+for the selected scope.
 
 ### Model Armor (Response Sanitization)
 
@@ -478,7 +523,7 @@ echo $?   # 3 — validation error (unknown service)
 `gws` uses a **two-phase parsing** strategy:
 
 1. Read `argv[1]` to identify the service (e.g. `drive`)
-2. Fetch the service's Discovery Document (cached 24 h)
+2. Fetch the service's Discovery Document (cached 24 h). Invalid cached JSON triggers a refetch. Only a successfully parsed response replaces the cache entry.
 3. Build a `clap::Command` tree from the document's resources and methods
 4. Re-parse the remaining arguments
 5. Authenticate, build the HTTP request, execute

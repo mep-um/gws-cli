@@ -75,7 +75,10 @@ fn write_cache(tz_name: &str) {
 }
 
 /// Fetch the account timezone from the Google Calendar Settings API.
-async fn fetch_account_timezone(client: &reqwest::Client, token: &str) -> Result<Tz, GwsError> {
+pub(crate) async fn fetch_account_timezone(
+    client: &reqwest::Client,
+    token: &str,
+) -> Result<Tz, GwsError> {
     let url = "https://www.googleapis.com/calendar/v3/users/me/settings/timezone";
     let resp = client
         .get(url)
@@ -116,8 +119,6 @@ async fn fetch_account_timezone(client: &reqwest::Client, token: &str) -> Result
         ))
     })?;
 
-    // Cache for future use
-    write_cache(tz_name);
     tracing::info!(
         timezone = tz_name,
         source = "calendar_api",
@@ -165,7 +166,10 @@ pub async fn resolve_account_timezone(
 
     // 3. Fetch from Calendar Settings API
     match fetch_account_timezone(client, token).await {
-        Ok(tz) => return Ok(tz),
+        Ok(tz) => {
+            write_cache(tz.name());
+            return Ok(tz);
+        }
         Err(e) => {
             tracing::warn!(error = %e, "failed to fetch account timezone, falling back to local");
         }

@@ -19,7 +19,18 @@ use std::fmt::Write;
 
 pub(super) const BATCH: &str = "https://tasks.googleapis.com/batch";
 pub(super) const BATCH_SIZE: usize = 50;
-pub(super) type Envelope = Result<(String, Vec<u8>), &'static str>;
+pub(super) type Envelope = Result<(String, Vec<u8>), Failure>;
+
+pub(super) enum Failure {
+    Stop(&'static str),
+    Retry(&'static str, Option<String>),
+}
+
+impl From<&'static str> for Failure {
+    fn from(reason: &'static str) -> Self {
+        Self::Stop(reason)
+    }
+}
 
 #[derive(Debug, PartialEq)]
 struct Batch {
@@ -57,7 +68,21 @@ impl<T: Transport> Session<'_, T> {
                 unassigned,
             } = match self.send_batch(lists, &pending, attempt).await {
                 Ok(result) => result,
-                Err(reason) => Batch {
+                Err(Failure::Retry(_, after)) if attempt < client::MAX_RETRIES => {
+                    let delay = client::compute_retry_delay(after.as_deref(), attempt);
+                    tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+                    continue;
+                }
+                Err(Failure::Stop(TIMEOUT)) => {
+                    // Headers arrived, but the missing body could conceal a rejection.
+                    self.stop_reason = Some(TIMEOUT);
+                    Batch {
+                        pages: vec![Err(TIMEOUT); pending.len()],
+                        delay: 0,
+                        unassigned: None,
+                    }
+                }
+                Err(Failure::Stop(reason) | Failure::Retry(reason, _)) => Batch {
                     pages: vec![Err(reason); pending.len()],
                     delay: 0,
                     unassigned: None,
@@ -87,7 +112,7 @@ impl<T: Transport> Session<'_, T> {
         lists: &[Value],
         pending: &[usize],
         attempt: u32,
-    ) -> Result<Batch, &'static str> {
+    ) -> Result<Batch, Failure> {
         let boundary = format!("batch_{}", uuid::Uuid::new_v4().simple());
         let mut body = String::new();
         for (index, &original) in pending.iter().enumerate() {
@@ -113,7 +138,7 @@ impl<T: Transport> Session<'_, T> {
             )
             .body(body);
         let (content_type, bytes) = self.transport.batch(request).await?;
-        parse_batch(&content_type, &bytes, pending.len(), attempt)
+        parse_batch(&content_type, &bytes, pending.len(), attempt).map_err(Failure::Stop)
     }
 }
 
@@ -478,7 +503,14 @@ mod tests {
                     "Content-ID: <item-{index}>\r\n\r\nGET /tasks/v1/lists/{id}/tasks?"
                 )));
             }
-            Ok((TYPE.into(), bytes))
+            match bytes.as_slice() {
+                b"outer 429" => Err(Failure::Retry("batch rate limited", Some("0".into()))),
+                b"connection" => Err(Failure::Retry("request failed", None)),
+                b"body timeout" => Err(Failure::Stop(TIMEOUT)),
+                b"header timeout" => Err(Failure::Retry(TIMEOUT, None)),
+                b"outer 401" => Err(Failure::Stop(REJECTED)),
+                _ => Ok((TYPE.into(), bytes)),
+            }
         }
 
         async fn send(&self, _: RequestBuilder, _: bool) -> Response {
@@ -551,6 +583,59 @@ mod tests {
             assert_eq!(lists[0]["reason"], expected);
             assert_eq!(lists[1]["reason"], expected);
             assert_eq!(lists[2]["status"], "complete");
+        }
+    }
+
+    #[tokio::test]
+    async fn timed_out_body_stops_cursors_and_later_batches() {
+        let mut parts: Vec<_> = (0..BATCH_SIZE).map(|id| (id, 200, EMPTY)).collect();
+        parts[0] = (
+            0,
+            200,
+            r#"{"kind":"tasks#tasks","nextPageToken":"blocked"}"#,
+        );
+        parts[1] = (1, 429, "{}");
+        let steps = Steps(Mutex::new(VecDeque::from([
+            ((0..BATCH_SIZE).collect(), throttled(&parts)),
+            (vec![1], b"body timeout".to_vec()),
+        ])));
+        let mut lists: Vec<_> = (0..=BATCH_SIZE)
+            .map(|id| json!({"id":id.to_string()}))
+            .collect();
+        let client = Client::new();
+        let mut reader = session(&client, &steps);
+        reader.read_lists(&mut lists).await;
+        assert_eq!(reader.stop_reason, Some(TIMEOUT));
+        for index in [0, 1, BATCH_SIZE] {
+            assert_eq!(lists[index]["reason"], TIMEOUT);
+        }
+        assert_eq!(lists[2]["status"], "complete");
+        assert!(steps.0.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn envelope_and_parts_share_one_budget() {
+        for (last, reason) in [
+            (b"connection".to_vec(), "request failed"),
+            (b"header timeout".to_vec(), TIMEOUT),
+            (b"outer 429".to_vec(), "batch rate limited"),
+            (throttled(&[(0, 429, "{}")]), RATE_LIMITED),
+            (b"outer 401".to_vec(), REJECTED),
+        ] {
+            let steps = Steps(Mutex::new(VecDeque::from([
+                (vec![0, 1], b"outer 429".to_vec()),
+                (vec![0, 1], throttled(&[(0, 200, EMPTY), (1, 429, "{}")])),
+                (vec![1], b"outer 429".to_vec()),
+                (vec![1], last),
+            ])));
+            let mut lists = [json!({"id":"0"}), json!({"id":"1"})];
+            let client = Client::new();
+            let mut reader = session(&client, &steps);
+            reader.read_lists(&mut lists).await;
+            assert!(steps.0.lock().unwrap().is_empty());
+            assert_eq!(lists[0]["status"], "complete");
+            assert_eq!(lists[1]["reason"], reason);
+            assert_eq!(reader.stop_reason, (reason == REJECTED).then_some(REJECTED));
         }
     }
 

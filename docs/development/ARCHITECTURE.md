@@ -20,7 +20,14 @@ for each list. The `tasks +open` helper handles that orchestration.
 The existing helpers are documented in
 [`src/helpers/README.md`](../../crates/google-workspace-cli/src/helpers/README.md).
 
-The CLI caches Discovery documents for 24 hours. In
+The CLI caches Discovery documents for 24 hours. Invalid cached JSON is
+a miss. Parsing precedes publication, and each writer uses a unique
+temporary file in the destination directory before atomic replacement.
+The Tasks helper can set a per-request deadline before Discovery using
+the same static argument definition as the final command. The deadline
+also covers refresh, UserInfo and Tasks response bodies.
+
+In
 [`auth.rs`](../../crates/google-workspace-cli/src/auth.rs),
 authorized-user credentials use `reqwest` to refresh when a proxy is
 configured. Without a proxy, the OAuth library's encrypted token storage can
@@ -29,9 +36,12 @@ proxy-enabled path. The reported request latency does not show how much time
 belongs to the proxy, token refresh, or the Google API.
 
 The [`+standup-report` helper](../../crates/google-workspace-cli/src/helpers/workflows.rs)
-makes one request for the `@default` task list. It can emit a warning and
-report a zero count when that request or its output is unavailable. That count
-does not show that other lists or assigned work were checked.
+uses the Tasks scan before Calendar. Ordinary authentication keeps the
+default-list scope. With `--account`, the helper verifies one user token
+for all lists and reuses it for Calendar without the shared timezone cache.
+Only verified Tasks reads use the configured quota project. Both paths
+project tasks to title and due date. Incomplete scans exit
+without a count or raw task records.
 
 ## Authentication and stored state
 
@@ -55,6 +65,13 @@ Linux. Status, export and setup previews skip that maintenance and leave the
 key cache for a later login untouched. Token caches use scopes as their
 lookup key within a profile.
 
+For a non-interactive Tasks read, macOS Keychain interaction is disabled
+only during synchronous key lookup. The guard restores interaction on
+drop if it was enabled on entry. On Linux, unattended reads bypass the
+mock provider and use only an existing file key. Other native backends
+fail closed before lookup. Tests use the file backend, so native behavior needs separate
+verification with an authorized disposable item.
+
 ## Reading open tasks
 
 The [Tasks helper](../../crates/google-workspace-cli/src/helpers/tasks.rs)
@@ -73,6 +90,8 @@ project apply throughout task retrieval.
 The reader checks the outer HTTP result and each response part separately.
 It matches Content-IDs to the original list order and retries throttled
 parts using the [shared retry policy](../../crates/google-workspace/src/client.rs).
+The batch reader owns the retry counter. Each transport call sends once,
+so a mix of envelope and part failures cannot multiply retry budgets.
 A read scoped to one list does not establish anything about other lists. See the
 [decisions](decisions/README.md) for the limits of a complete result and
 the differences between this read and ordinary token storage.

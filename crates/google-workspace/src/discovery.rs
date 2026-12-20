@@ -192,6 +192,16 @@ pub async fn fetch_discovery_document(
     version: &str,
     cache_dir: Option<&std::path::Path>,
 ) -> anyhow::Result<RestDescription> {
+    fetch_discovery_document_with_timeout(service, version, cache_dir, None).await
+}
+
+/// As above, with an optional timeout for each HTTP request including its body.
+pub async fn fetch_discovery_document_with_timeout(
+    service: &str,
+    version: &str,
+    cache_dir: Option<&std::path::Path>,
+    timeout: Option<std::time::Duration>,
+) -> anyhow::Result<RestDescription> {
     // Validate service and version to prevent path traversal in cache filenames
     // and injection in discovery URLs.
     let service =
@@ -207,10 +217,12 @@ pub async fn fetch_discovery_document(
         if let Ok(metadata) = tokio::fs::metadata(&cache_file).await {
             if let Ok(modified) = metadata.modified() {
                 if modified.elapsed().unwrap_or_default() < std::time::Duration::from_secs(86400) {
-                    let data = tokio::fs::read_to_string(&cache_file).await?;
-                    let doc: RestDescription = serde_json::from_str(&data)?;
-                    tracing::debug!(service = %service, version = %version, "Discovery cache hit");
-                    return Ok(doc);
+                    let data = tokio::fs::read(&cache_file).await?;
+                    if let Some(doc) = cached_document(&data) {
+                        tracing::debug!(service = %service, version = %version, "Discovery cache hit");
+                        return Ok(doc);
+                    }
+                    tracing::debug!("Invalid Discovery cache entry, fetching replacement");
                 }
             }
         }
@@ -223,11 +235,14 @@ pub async fn fetch_discovery_document(
     );
 
     tracing::debug!(service = %service, version = %version, "Fetching discovery document");
-    let client = crate::client::build_client()?;
+    let client = match timeout {
+        Some(limit) => crate::client::client_builder().timeout(limit).build()?,
+        None => crate::client::build_client()?,
+    };
     let resp = client.get(&url).send().await?;
 
     let body = if resp.status().is_success() {
-        resp.text().await?
+        resp.bytes().await?
     } else {
         // Try the $discovery/rest URL pattern used by newer APIs (Forms, Keep, Meet, etc.)
         let alt_url = format!("https://{service}.googleapis.com/$discovery/rest");
@@ -242,24 +257,65 @@ pub async fn fetch_discovery_document(
                 alt_resp.status()
             );
         }
-        alt_resp.text().await?
+        alt_resp.bytes().await?
     };
 
-    // Write to cache
-    if let Some(dir) = cache_dir {
-        let cache_file = dir.join(format!("{service}_{version}.json"));
-        if let Err(e) = tokio::fs::write(&cache_file, &body).await {
+    let cache_file = cache_dir.map(|dir| dir.join(format!("{service}_{version}.json")));
+    parse_and_cache(&body, cache_file.as_deref())
+}
+
+fn cached_document(data: &[u8]) -> Option<RestDescription> {
+    serde_json::from_slice(data).ok()
+}
+
+fn parse_and_cache(body: &[u8], path: Option<&std::path::Path>) -> anyhow::Result<RestDescription> {
+    let doc = serde_json::from_slice(body)?;
+    if let Some(path) = path {
+        if let Err(e) = publish(path, body) {
             tracing::warn!(error = %e, "Failed to write discovery cache");
         }
     }
-
-    let doc: RestDescription = serde_json::from_str(&body)?;
     Ok(doc)
+}
+
+fn publish(path: &std::path::Path, body: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut temp = tempfile::NamedTempFile::new_in(
+        path.parent().unwrap_or_else(|| std::path::Path::new(".")),
+    )?;
+    temp.write_all(body)?;
+    temp.persist(path)?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_replacement_preserves_valid_documents_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("tasks_v1.json");
+        let valid = br#"{"name":"tasks","version":"v1","rootUrl":"https://example.invalid/"}"#;
+        for invalid in [b"{".as_slice(), b"{}", &[0xff]] {
+            std::fs::write(&path, invalid).unwrap();
+            assert!(cached_document(&std::fs::read(&path).unwrap()).is_none());
+            assert_eq!(parse_and_cache(valid, Some(&path)).unwrap().name, "tasks");
+            assert!(parse_and_cache(invalid, Some(&path)).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), valid);
+            assert_eq!(
+                cached_document(&std::fs::read(&path).unwrap())
+                    .unwrap()
+                    .name,
+                "tasks"
+            );
+        }
+        let blocked = root.join("directory");
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(parse_and_cache(valid, Some(&blocked)).is_ok());
+        assert_eq!(std::fs::read_dir(root).unwrap().count(), 2);
+    }
 
     #[test]
     fn test_deserialize_rest_description() {

@@ -32,14 +32,8 @@ Token refresh can update a shared cache before a later Tasks request fails.
 Other commands using that profile can see changed state even when the person
 received no usable result.
 
-## Standup summaries can omit work or report a misleading zero
+## Keychain prompts can interrupt reads after an upgrade
 
-The existing `workflow +standup-report` reads one page of the default list.
-Work on other lists or later pages and assigned tasks can be missing. The
-summary can also show zero when the request fails or the response is malformed.
-
-## Upgrades may affect native credential access
-
-An upgraded executable may be treated differently by a native credential
-store. It remains unknown whether a future reader will retain access after an
-upgrade or require another prompt.
+During a [signed upgrade check](experiments/tasks.md#keychain-access-across-a-signed-upgrade)
+on macOS, Keychain prompted twice. An unattended read after an upgrade
+may block even when the previous build could read the same item.

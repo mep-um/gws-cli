@@ -167,6 +167,17 @@ were unchanged. The incomplete report and its exit code were checked in
 Rust tests with synthetic data. The CLI checks did not exercise a live
 or partially successful scan.
 
+### Offline startup and dry runs
+
+Seed a disposable profile with valid cached Tasks Discovery JSON and
+confirm that `tasks +open --account reader@example.invalid --dry-run`
+succeeds offline. Truncate the cache entry and repeat with
+`--request-timeout-secs 1` and a loopback-only HTTPS proxy that accepts
+CONNECT and then stalls. Observe an actual CONNECT, a Discovery error
+near the requested deadline and an unchanged truncated entry after the
+failed fetch. With an empty profile, `workflow +standup-report --dry-run`
+must succeed offline both with and without `--account reader@example.invalid`.
+
 ## Native and live evidence
 
 With separate approval for native access, have the intended executable read
@@ -199,6 +210,21 @@ decryption check with a temporary `HOME` and passed with the normal `HOME`.
 The file backend decrypted the same fixture. Removing the item restored the
 negative result. This comparison does not establish the cause of earlier
 credential-store failures or predict access after an upgrade.
+
+### Checking access across a signed upgrade
+
+With approval for signing and native access, use copies of both builds.
+Check that each satisfies the other's designated code requirement. Record
+whether their code hashes differ. Agree in advance which disposable item
+and executable the operator may approve and when to stop.
+
+During step 2 of the [Keychain check](#checking-macos-keychain-access),
+repeat the successful read in a fresh process. Replace the executable at
+the same path with the candidate, leaving the item and profile unchanged.
+Check the candidate's first read and a repeat in a fresh process. Record
+prompts separately from decryption results. A successful read after manual
+approval cannot establish unattended access. Finish with step 3 even if
+the upgrade fails.
 
 ### Checking a live Tasks read
 

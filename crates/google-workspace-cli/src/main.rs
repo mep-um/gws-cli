@@ -145,6 +145,10 @@ async fn run() -> Result<(), GwsError> {
     // Parse service name and optional version override
     let (api_name, version) = parse_service_and_version(&args, &first_arg)?;
 
+    let sub_args = filter_args_for_subcommand(&args, &first_arg);
+    // The helper's arguments are static, so the same clap definition can
+    // apply its timeout to Discovery before we have the dynamic command tree.
+    let timeout = tasks_discovery_timeout(&api_name, &sub_args)?;
     // For synthetic services (no Discovery doc), use an empty RestDescription
     let discovery_start = std::time::Instant::now();
     let doc = if api_name == "workflow" {
@@ -153,6 +157,11 @@ async fn run() -> Result<(), GwsError> {
             description: Some("Cross-service productivity workflows".to_string()),
             ..Default::default()
         }
+    } else if timeout.is_some() {
+        let cache = auth_commands::config_dir().join("cache");
+        discovery::fetch_discovery_document_with_timeout(&api_name, &version, Some(&cache), timeout)
+            .await
+            .map_err(|e| GwsError::Discovery(format!("{e:#}")))?
     } else {
         // Fetch the Discovery Document
         discovery::fetch_discovery_document(&api_name, &version)
@@ -163,11 +172,6 @@ async fn run() -> Result<(), GwsError> {
 
     // Build the dynamic command tree (all commands shown regardless of auth state)
     let cli = commands::build_cli(&doc);
-
-    // Re-parse args (skip argv[0] which is the binary, and argv[1] which is the service name)
-    // Filter out --api-version and its value
-    // Prepend "gws" as the program name since try_get_matches_from expects argv[0]
-    let sub_args = filter_args_for_subcommand(&args, &first_arg);
 
     let matches = cli.try_get_matches_from(&sub_args).map_err(|e| {
         // If it's a help or version display, print it and exit cleanly
@@ -355,6 +359,34 @@ pub fn parse_service_and_version(
     Ok((api_name, version))
 }
 
+fn tasks_discovery_timeout(
+    service: &str,
+    args: &[String],
+) -> Result<Option<std::time::Duration>, GwsError> {
+    if service != "tasks"
+        || !args.iter().any(|a| a == "+open")
+        || !args
+            .iter()
+            .any(|a| a == "--request-timeout-secs" || a.starts_with("--request-timeout-secs="))
+    {
+        return Ok(None);
+    }
+    let doc = discovery::RestDescription {
+        name: service.into(),
+        ..Default::default()
+    };
+    match commands::build_cli(&doc).try_get_matches_from(args) {
+        Ok(matches) => Ok(matches
+            .subcommand_matches("+open")
+            .and_then(helpers::tasks::request_timeout)),
+        Err(e) if e.kind() == clap::error::ErrorKind::DisplayHelp => {
+            print!("{e}");
+            std::process::exit(0);
+        }
+        Err(e) => Err(GwsError::Validation(e.to_string())),
+    }
+}
+
 pub fn filter_args_for_subcommand(args: &[String], service_name: &str) -> Vec<String> {
     let mut sub_args: Vec<String> = vec!["gws".to_string()];
     let mut skip_next = false;
@@ -534,6 +566,27 @@ fn is_version_flag(arg: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timeout_is_scoped_to_tasks_open() {
+        for value in ["0", "bad", "1", "-1"] {
+            let args = vec![
+                "gws".into(),
+                "--dry-run".into(),
+                "+open".into(),
+                "--account".into(),
+                "test@example.invalid".into(),
+                format!("--request-timeout-secs={value}"),
+            ];
+            assert!(tasks_discovery_timeout("drive", &args).unwrap().is_none());
+            let timeout = tasks_discovery_timeout("tasks", &args);
+            if value == "1" {
+                assert_eq!(timeout.unwrap(), Some(std::time::Duration::from_secs(1)));
+            } else {
+                assert!(timeout.is_err());
+            }
+        }
+    }
 
     #[test]
     fn test_parse_pagination_config_defaults() {
