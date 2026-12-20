@@ -15,7 +15,7 @@
 //! A single verified user session for an entire open Tasks read.
 
 use super::{modelarmor::SanitizeConfig, Helper};
-use crate::{auth, client, discovery::RestDescription, error::GwsError, validate};
+use crate::{auth, discovery::RestDescription, error::GwsError, validate};
 use clap::{Arg, ArgMatches, Command};
 use reqwest::{Client, RequestBuilder};
 use serde_json::{json, Value};
@@ -25,45 +25,10 @@ use std::{
     pin::Pin,
 };
 
-mod batch;
-
-pub(crate) async fn timed<F: Future>(stage: &'static str, operation: F) -> F::Output {
-    let start = std::time::Instant::now();
-    let result = operation.await;
-    log_timing(stage, start.elapsed());
-    result
-}
-
-pub(crate) fn log_timing(stage: &'static str, elapsed: std::time::Duration) {
-    tracing::debug!(target: "gws::tasks::timing", "tasks_timing stage={} elapsed_ms={}", stage, elapsed.as_millis());
-}
-
-const USERINFO: &str = "https://openidconnect.googleapis.com/v1/userinfo";
+use super::read::*;
+pub(super) const BATCH: &str = "https://tasks.googleapis.com/batch";
 const TASKS: &str = "https://tasks.googleapis.com/tasks/v1";
-const RATE_LIMITED: &str = "rate limited";
-const REJECTED: &str = "access token rejected";
-const TIMEOUT: &str = "request timed out";
-const MALFORMED: &str = "malformed response";
-
 pub struct TasksHelper;
-
-#[derive(Debug, thiserror::Error)]
-#[error("Incomplete Tasks read")]
-struct IncompleteRead(Value);
-
-pub(crate) fn incomplete_report(error: &GwsError) -> Option<(&Value, i32)> {
-    let GwsError::Other(cause) = error else {
-        return None;
-    };
-    cause
-        .downcast_ref::<IncompleteRead>()
-        .map(|report| (&report.0, GwsError::EXIT_CODE_API))
-}
-
-pub(crate) fn request_timeout(args: &ArgMatches) -> Option<std::time::Duration> {
-    args.get_one::<u32>("request-timeout-secs")
-        .map(|&seconds| std::time::Duration::from_secs(seconds.into()))
-}
 
 impl Helper for TasksHelper {
     fn inject_commands(&self, cmd: Command, _: &RestDescription) -> Command {
@@ -131,14 +96,14 @@ impl Helper for TasksHelper {
                 let mut plan =
                     json!({"dry_run":true,"method":"GET","requests":requests,"allPages":true});
                 if list.is_none() {
-                    plan["batch"] = json!({"method":"POST","url":batch::BATCH,
+                    plan["batch"] = json!({"method":"POST","url":BATCH,
                         "minimumLists":2,"maxParts":batch::BATCH_SIZE,
                         "firstPageGet":requests.last(),"continuationMethod":"GET"});
                 }
                 println!("{plan}");
                 return Ok(true);
             }
-            let client = tasks_client(request_timeout(args))?;
+            let client = read_client(request_timeout(args))?;
             let (_, report) = verified_read(
                 &client,
                 &Google,
@@ -154,128 +119,11 @@ impl Helper for TasksHelper {
     }
 }
 
-pub(super) fn tasks_client(timeout: Option<std::time::Duration>) -> Result<Client, GwsError> {
-    let mut builder = client::client_builder().redirect(reqwest::redirect::Policy::none());
-    if let Some(limit) = timeout {
-        builder = builder.timeout(limit);
-    }
-    builder
-        .build()
-        .map_err(|_| GwsError::Auth("Tasks read blocked. Cannot initialize HTTP client.".into()))
-}
-
-pub(super) fn valid_account(email: &str) -> bool {
-    let Some((local, domain)) = email.split_once('@') else {
-        return false;
-    };
-    !local.is_empty()
-        && !local.starts_with('.')
-        && !local.ends_with('.')
-        && !local.contains("..")
-        && local
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b".!#$%&'*+-/=?^_`{|}~".contains(&b))
-        && domain.contains('.')
-        && domain.split('.').all(|label| {
-            !label.is_empty()
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        })
-}
-
 fn valid_id(id: &str) -> bool {
     validate::validate_resource_name(id).is_ok()
         && id != "."
         && !id.contains(['/', '\\'])
         && !id.contains(char::is_whitespace)
-}
-
-type Response = Result<Value, &'static str>;
-
-// Tests inspect the actual request builders, without configurable endpoint overrides.
-trait Transport: Sync {
-    fn send(&self, request: RequestBuilder, retry: bool) -> impl Future<Output = Response> + Send;
-    fn batch(&self, request: RequestBuilder) -> impl Future<Output = batch::Envelope> + Send;
-}
-
-struct Google;
-
-impl Transport for Google {
-    async fn batch(&self, request: RequestBuilder) -> batch::Envelope {
-        // One send here. The reader owns the shared envelope and part budget.
-        let response = request.send().await.map_err(|e| {
-            if e.is_timeout() {
-                batch::Failure::Retry(TIMEOUT, None)
-            } else if e.is_connect() {
-                batch::Failure::Retry("request failed", None)
-            } else {
-                batch::Failure::Stop("request failed")
-            }
-        })?;
-        if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            let after = response
-                .headers()
-                .get(reqwest::header::RETRY_AFTER)
-                .and_then(|value| value.to_str().ok())
-                .map(str::to_owned);
-            return Err(batch::Failure::Retry("batch rate limited", after));
-        }
-        batch::check_envelope_status(response.status().as_u16())?;
-        let content_type = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .ok_or(MALFORMED)?
-            .to_owned();
-        Ok((
-            content_type,
-            response
-                .bytes()
-                .await
-                .map_err(|e| if e.is_timeout() { TIMEOUT } else { MALFORMED })?
-                .to_vec(),
-        ))
-    }
-
-    async fn send(&self, request: RequestBuilder, retry: bool) -> Response {
-        let response = if retry {
-            // A malformed authorization header can leave an unusable builder.
-            let request = request.try_clone().ok_or("invalid request")?;
-            client::send_with_retry(|| request.try_clone().expect("cloneable GET")).await
-        } else {
-            request.send().await
-        }
-        .map_err(|e| {
-            if e.is_timeout() {
-                "request timed out"
-            } else {
-                "request failed"
-            }
-        })?;
-        check_status(response.status().as_u16())?;
-        response.json().await.map_err(|e| {
-            if e.is_timeout() {
-                "request timed out"
-            } else {
-                MALFORMED
-            }
-        })
-    }
-}
-
-fn check_status(status: u16) -> Result<(), &'static str> {
-    match status {
-        200 => Ok(()),
-        401 => Err(REJECTED),
-        403 => Err("access denied"),
-        404 => Err("list not found"),
-        429 => Err(RATE_LIMITED),
-        500..=599 => Err("service unavailable"),
-        _ => Err("unexpected HTTP status"),
-    }
 }
 
 async fn verified_read(
@@ -285,52 +133,9 @@ async fn verified_read(
     list: Option<&str>,
     non_interactive: bool,
 ) -> Result<(String, Value), GwsError> {
-    if !valid_account(account) {
-        return Err(GwsError::Validation(
-            "Provide a valid --account email.".into(),
-        ));
-    }
-    let token = auth::read_only_token(client, non_interactive, |request| async {
-        transport.send(request, false).await
-    })
-    .await?;
-    if !token.bytes().all(|b| b.is_ascii_graphic()) {
-        return Err(GwsError::Auth(
-            "Tasks read blocked. Invalid access token.".into(),
-        ));
-    }
-    let identity = timed(
-        "userinfo",
-        transport.send(client.get(USERINFO).bearer_auth(&token), true),
-    )
-    .await
-    .map_err(|reason| {
-        GwsError::Auth(
-            match reason {
-                REJECTED => {
-                    "Tasks read blocked. UserInfo rejected the access token. Check the sign-in."
-                }
-                "request failed" | "request timed out" | "service unavailable" | RATE_LIMITED => {
-                    "Tasks read blocked. UserInfo unavailable. Check connectivity and retry."
-                }
-                _ => "Tasks read blocked. Cannot verify identity. Check the email scope.",
-            }
-            .into(),
-        )
-    })?;
-    let Some(email) = identity["email"]
-        .as_str()
-        .filter(|email| valid_account(email) && identity["email_verified"] == true)
-    else {
-        return Err(GwsError::Auth(
-            "Tasks read blocked. Verified email missing. Check the email scope.".into(),
-        ));
-    };
-    if !email.eq_ignore_ascii_case(account) {
-        return Err(GwsError::Auth(
-            "Tasks read blocked. Verified email does not match --account.".into(),
-        ));
-    }
+    let token =
+        verified_token_with_timing(client, transport, account, non_interactive, Timing::Tasks)
+            .await?;
     let quota = auth::get_quota_project();
     let report = scan(client, transport, &token, list, quota.as_deref()).await;
     Ok((token, report))
@@ -391,6 +196,13 @@ async fn standup_read(
     Ok((token, tasks))
 }
 
+fn task_reason(reason: &str) -> &str {
+    match reason {
+        "resource not found" => "list not found",
+        other => other,
+    }
+}
+
 async fn scan(
     client: &Client,
     transport: &impl Transport,
@@ -398,24 +210,20 @@ async fn scan(
     list: Option<&str>,
     quota_project: Option<&str>,
 ) -> Value {
-    let mut session = Session {
-        client,
-        transport,
-        token,
-        quota_project,
-        stop_reason: None,
-        batch_error: None,
-    };
+    let mut session = Session::new(client, transport, token, quota_project);
     let mut lists = Vec::new();
     let discovery_error = if let Some(id) = list {
         lists.push(json!({"id":id}));
         None
     } else {
-        timed("list_discovery", session.pages(None, None, &mut lists))
+        Timing::Tasks
+            .timed("list_discovery", session.pages(None, None, &mut lists))
             .await
             .err()
     };
-    timed("task_fetch", session.read_lists(&mut lists)).await;
+    Timing::Tasks
+        .timed("task_fetch", session.read_lists(&mut lists))
+        .await;
     let complete = discovery_error.is_none()
         && session.batch_error.is_none()
         && lists.iter().all(|entry| entry["status"] == "complete");
@@ -429,7 +237,7 @@ async fn scan(
     };
     let mut report = json!({"status":status,"lists":lists});
     if let Some(reason) = discovery_error {
-        report["discoveryError"] = json!(reason);
+        report["discoveryError"] = json!(task_reason(reason));
     }
     if let Some(reason) = session.batch_error {
         report["batchError"] = json!(reason);
@@ -437,22 +245,26 @@ async fn scan(
     report
 }
 
-struct Session<'a, T> {
-    client: &'a Client,
-    transport: &'a T,
-    token: &'a str,
-    quota_project: Option<&'a str>,
-    stop_reason: Option<&'static str>,
-    batch_error: Option<&'static str>,
-}
-
 impl<T: Transport> Session<'_, T> {
-    fn authorize(&self, request: RequestBuilder) -> RequestBuilder {
-        let mut request = request.bearer_auth(self.token);
-        if let Some(project) = self.quota_project {
-            request = request.header("x-goog-user-project", project);
+    pub(super) async fn read_lists(&mut self, lists: &mut [Value]) {
+        if let [list] = lists {
+            self.read_list(list, None).await;
+            return;
         }
-        request
+        for chunk in lists.chunks_mut(batch::BATCH_SIZE) {
+            let responses = self
+                .batch_pages(BATCH, chunk.len(), |session, index| {
+                    let id = chunk[index]["id"]
+                        .as_str()
+                        .filter(|id| valid_id(id))
+                        .ok_or(MALFORMED)?;
+                    Ok(session.page_request(Some(id)))
+                })
+                .await;
+            for (list, first) in chunk.iter_mut().zip(responses) {
+                self.read_list(list, Some(first)).await;
+            }
+        }
     }
 
     fn page_request(&self, list: Option<&str>) -> RequestBuilder {
@@ -484,7 +296,7 @@ impl<T: Transport> Session<'_, T> {
             } else {
                 "partial"
             });
-            entry["reason"] = json!(reason);
+            entry["reason"] = json!(task_reason(reason));
         } else {
             entry["status"] = json!("complete");
         }
@@ -512,18 +324,11 @@ impl<T: Transport> Session<'_, T> {
             let mut body = if let Some(response) = first.take() {
                 response?
             } else {
-                if let Some(reason) = self.stop_reason {
-                    return Err(reason);
-                }
-                let mut request = self.authorize(self.page_request(list));
+                let mut request = self.page_request(list);
                 if let Some(cursor) = page {
                     request = request.query(&[("pageToken", cursor)]);
                 }
-                let response = self.transport.send(request, true).await;
-                if matches!(response, Err(REJECTED)) {
-                    self.stop_reason = Some(REJECTED);
-                }
-                response?
+                self.get(request).await?
             };
             if body["kind"] != kind || body.get("error").is_some() {
                 return Err(MALFORMED);
@@ -926,7 +731,7 @@ mod tests {
             USERINFO.to_string(),
             format!("{TASKS}/users/@me/lists?maxResults=1000"),
             format!("{TASKS}/users/@me/lists?maxResults=1000&pageToken=a%2Bb"),
-            batch::BATCH.to_string(),
+            BATCH.to_string(),
             format!("{TASKS}/lists/A%3D/tasks?maxResults=100&showAssigned=true&showCompleted=false&pageToken=a%26b"),
         ]);
     }
@@ -996,6 +801,23 @@ mod tests {
         let report = read(&Client::new(), &mock, ACCOUNT, None).await.unwrap();
         assert_eq!(report["status"], "complete");
         assert!(mock.urls.lock().unwrap()[2].starts_with(&format!("{TASKS}/lists/A/tasks?")));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn tasks_preserve_not_found_diagnostics() {
+        let _quota = EnvVarGuard::set("GOOGLE_WORKSPACE_PROJECT_ID", "synthetic-project");
+        let _token = EnvVarGuard::set(TOKEN, "synthetic");
+        for list in [None, Some("A")] {
+            let mock = Mock::new(vec![identity(), Err(check_status(404).unwrap_err())]);
+            let report = read(&Client::new(), &mock, ACCOUNT, list).await.unwrap();
+            let reason = if list.is_some() {
+                &report["lists"][0]["reason"]
+            } else {
+                &report["discoveryError"]
+            };
+            assert_eq!(reason, "list not found");
+        }
     }
 
     #[tokio::test]
@@ -1144,7 +966,7 @@ mod tests {
         assert_eq!(check_status(200), Ok(()));
         assert_eq!(check_status(401), Err(REJECTED));
         assert_eq!(check_status(403), Err("access denied"));
-        assert_eq!(check_status(404), Err("list not found"));
+        assert_eq!(check_status(404), Err("resource not found"));
         assert_eq!(check_status(429), Err("rate limited"));
         assert_eq!(check_status(500), Err("service unavailable"));
         for status in [204, 302] {
@@ -1153,7 +975,7 @@ mod tests {
     }
 
     #[test]
-    fn incomplete_report_preserves_json_and_selects_api_exit_only_for_tasks() {
+    fn incomplete_report_preserves_json_and_selects_api_exit_only_for_incomplete_reads() {
         let report = json!({"status":"partial","lists":[{"id":"A","status":"unread"}]});
         let error = GwsError::Other(IncompleteRead(report.clone()).into());
         assert_eq!(incomplete_report(&error), Some((&report, 1)));

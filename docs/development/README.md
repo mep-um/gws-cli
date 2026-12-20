@@ -9,6 +9,7 @@ CLI, open Tasks work, proposed behavior, test evidence, and upstream maintenance
   from questions that still need evidence.
 - [Decisions](decisions/README.md) explains the shared authentication
   policy and the account and storage guarantees for `tasks +open`.
+- [Workspace search](proposals/workspace-search.md) outlines phased service support.
 - The [Tasks proposal](proposals/tasks.md) and
   [credential preservation proposal](proposals/credential-preservation.md)
   preserve the alternatives considered during design.

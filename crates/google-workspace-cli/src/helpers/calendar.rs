@@ -18,10 +18,11 @@ use crate::error::GwsError;
 use crate::executor;
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use serde_json::json;
-use serde_json::Value;
 use std::future::Future;
 use std::pin::Pin;
 
+pub(super) mod apply;
+pub(super) mod reads;
 pub struct CalendarHelper;
 
 impl Helper for CalendarHelper {
@@ -120,7 +121,7 @@ TIPS:
                 .arg(
                     Arg::new("days")
                         .long("days")
-                        .help("Number of days ahead to show")
+                        .value_parser(clap::value_parser!(u32).range(1..)).help("Number of days ahead to show")
                         .value_name("N"),
                 )
                 .arg(
@@ -165,10 +166,13 @@ TIPS:
                 let (params_str, body_str, scopes) = build_insert_request(matches, doc)?;
 
                 let scopes_str: Vec<&str> = scopes.iter().map(|s| s.as_str()).collect();
-                let (token, auth_method) = match auth::get_token(&scopes_str).await {
-                    Ok(t) => (Some(t), executor::AuthMethod::OAuth),
-                    Err(_) if matches.get_flag("dry-run") => (None, executor::AuthMethod::None),
-                    Err(e) => return Err(GwsError::Auth(format!("Calendar auth failed: {e}"))),
+                let (token, auth_method) = if matches.get_flag("dry-run") {
+                    (None, executor::AuthMethod::None)
+                } else {
+                    let token = auth::get_token(&scopes_str)
+                        .await
+                        .map_err(|e| GwsError::Auth(format!("Calendar auth failed: {e}")))?;
+                    (Some(token), executor::AuthMethod::OAuth)
                 };
 
                 let events_res = doc.resources.get("events").ok_or_else(|| {
@@ -206,6 +210,15 @@ TIPS:
         })
     }
 }
+fn rolling_end(
+    start: chrono::DateTime<chrono_tz::Tz>,
+    days: u32,
+) -> Result<chrono::DateTime<chrono_tz::Tz>, GwsError> {
+    chrono::Duration::try_days(days.into())
+        .and_then(|elapsed| start.checked_add_signed(elapsed))
+        .ok_or_else(|| GwsError::Validation("Invalid day range".into()))
+}
+
 async fn handle_agenda(matches: &ArgMatches) -> Result<(), GwsError> {
     let cal_scope = "https://www.googleapis.com/auth/calendar.readonly";
     let token = auth::get_token(&[cal_scope])
@@ -226,192 +239,56 @@ async fn handle_agenda(matches: &ArgMatches) -> Result<(), GwsError> {
     let now_in_tz = chrono::Utc::now().with_timezone(&tz);
     let today_start_tz = crate::timezone::start_of_today(tz)?;
 
-    let days: i64 = if matches.get_flag("tomorrow") {
+    let days: u32 = if matches.get_flag("tomorrow") {
         1
     } else if matches.get_flag("week") {
         7
     } else {
-        matches
-            .get_one::<String>("days")
-            .and_then(|s| s.parse::<i64>().ok())
-            .unwrap_or(1)
+        matches.get_one::<u32>("days").copied().unwrap_or(1)
     };
 
-    let (time_min_dt, time_max_dt) = if matches.get_flag("today") {
-        // Today: account tz midnight to midnight+1
-        let end = today_start_tz + chrono::Duration::days(1);
-        (today_start_tz, end)
+    let advance = |start: chrono::DateTime<chrono_tz::Tz>, days: u64| {
+        start
+            .checked_add_days(chrono::Days::new(days))
+            .ok_or_else(|| GwsError::Validation("Invalid day range".into()))
+    };
+    let (min, max) = if matches.get_flag("today") {
+        (today_start_tz, advance(today_start_tz, 1)?)
     } else if matches.get_flag("tomorrow") {
-        // Tomorrow: account tz midnight+1 to midnight+2
-        let start = today_start_tz + chrono::Duration::days(1);
-        let end = today_start_tz + chrono::Duration::days(2);
-        (start, end)
+        (advance(today_start_tz, 1)?, advance(today_start_tz, 2)?)
     } else {
-        // From now, N days ahead
-        let end = now_in_tz + chrono::Duration::days(days);
-        (now_in_tz, end)
+        (now_in_tz, rolling_end(now_in_tz, days)?)
     };
-
-    let time_min = time_min_dt.to_rfc3339();
-    let time_max = time_max_dt.to_rfc3339();
-
-    // client already built above for timezone resolution
-    let calendar_filter = matches.get_one::<String>("calendar");
-
-    // 1. List all calendars
-    let list_url = "https://www.googleapis.com/calendar/v3/users/me/calendarList";
-    let list_resp = client
-        .get(list_url)
-        .bearer_auth(&token)
-        .send()
-        .await
-        .map_err(|e| GwsError::Other(anyhow::anyhow!("Failed to list calendars: {e}")))?;
-
-    if !list_resp.status().is_success() {
-        let err = list_resp.text().await.unwrap_or_default();
-        return Err(GwsError::Api {
-            code: 0,
-            message: err,
-            reason: "calendarList_failed".to_string(),
-            enable_url: None,
+    let window = reads::Window {
+        min: min.to_rfc3339(),
+        max: max.to_rfc3339(),
+        tz,
+    };
+    let mut session = super::read::Session::new(&client, &super::read::Google, &token, None);
+    let mut output = window
+        .events(
+            &mut session,
+            &[],
+            matches.get_one::<String>("calendar").map(String::as_str),
+            None,
+            usize::MAX,
+        )
+        .await;
+    if output["status"] != "complete" {
+        return Err(GwsError::Other(super::read::IncompleteRead(output).into()));
+    }
+    for event in output["events"].as_array_mut().unwrap() {
+        event.as_object_mut().unwrap().retain(|key, _| {
+            matches!(
+                key.as_str(),
+                "calendar" | "start" | "end" | "summary" | "location"
+            )
         });
     }
-
-    let list_json: Value = list_resp
-        .json()
-        .await
-        .map_err(|e| GwsError::Other(anyhow::anyhow!("Failed to parse calendar list: {e}")))?;
-
-    let calendars = list_json
-        .get("items")
-        .and_then(|i| i.as_array())
-        .cloned()
-        .unwrap_or_default();
-
-    // 2. For each calendar, fetch events concurrently
-    use futures_util::stream::{self, StreamExt};
-
-    // Pre-filter calendars and collect owned data to avoid lifetime issues
-    struct CalInfo {
-        id: String,
-        summary: String,
-    }
-    let filtered_calendars: Vec<CalInfo> = calendars
-        .iter()
-        .filter_map(|cal| {
-            let cal_id = cal.get("id").and_then(|v| v.as_str()).unwrap_or("");
-            let cal_summary = cal
-                .get("summary")
-                .and_then(|v| v.as_str())
-                .unwrap_or(cal_id);
-
-            // Apply calendar filter
-            if let Some(filter) = calendar_filter {
-                if !cal_summary.contains(filter.as_str()) && cal_id != filter.as_str() {
-                    return None;
-                }
-            }
-
-            Some(CalInfo {
-                id: cal_id.to_string(),
-                summary: cal_summary.to_string(),
-            })
-        })
-        .collect();
-
-    let mut all_events: Vec<Value> = stream::iter(filtered_calendars)
-        .map(|cal| {
-            let client = &client;
-            let token = &token;
-            let time_min = &time_min;
-            let time_max = &time_max;
-            async move {
-                let events_url = format!(
-                    "https://www.googleapis.com/calendar/v3/calendars/{}/events",
-                    crate::validate::encode_path_segment(&cal.id),
-                );
-
-                let resp = crate::client::send_with_retry(|| {
-                    client
-                        .get(&events_url)
-                        .query(&[
-                            ("timeMin", time_min.as_str()),
-                            ("timeMax", time_max.as_str()),
-                            ("singleEvents", "true"),
-                            ("orderBy", "startTime"),
-                            ("maxResults", "50"),
-                        ])
-                        .bearer_auth(token)
-                })
-                .await;
-
-                let resp = match resp {
-                    Ok(r) if r.status().is_success() => r,
-                    _ => return vec![],
-                };
-
-                let events_json: Value = match resp.json().await {
-                    Ok(v) => v,
-                    Err(_) => return vec![],
-                };
-
-                let mut events = Vec::new();
-                if let Some(items) = events_json.get("items").and_then(|i| i.as_array()) {
-                    for event in items {
-                        let start = event
-                            .get("start")
-                            .and_then(|s| s.get("dateTime").or_else(|| s.get("date")))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        let end = event
-                            .get("end")
-                            .and_then(|s| s.get("dateTime").or_else(|| s.get("date")))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        let summary = event
-                            .get("summary")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("(No title)")
-                            .to_string();
-                        let location = event
-                            .get("location")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
-
-                        events.push(json!({
-                            "start": start,
-                            "end": end,
-                            "summary": summary,
-                            "calendar": cal.summary,
-                            "location": location,
-                        }));
-                    }
-                }
-                events
-            }
-        })
-        .buffer_unordered(5)
-        .flat_map(stream::iter)
-        .collect()
-        .await;
-
-    // 3. Sort by start time
-    all_events.sort_by(|a, b| {
-        let a_start = a.get("start").and_then(|v| v.as_str()).unwrap_or("");
-        let b_start = b.get("start").and_then(|v| v.as_str()).unwrap_or("");
-        a_start.cmp(b_start)
-    });
-
-    let output = json!({
-        "events": all_events,
-        "count": all_events.len(),
-        "timeMin": time_min,
-        "timeMax": time_max,
-    });
-
+    output
+        .as_object_mut()
+        .unwrap()
+        .retain(|key, _| matches!(key.as_str(), "events" | "count" | "timeMin" | "timeMax"));
     println!(
         "{}",
         crate::formatter::format_value(&output, &output_format)
@@ -768,5 +645,15 @@ mod tests {
             tomorrow_rfc.contains("-07:00") || tomorrow_rfc.contains("-06:00"),
             "tomorrow boundary should carry Denver offset, got {tomorrow_rfc}"
         );
+    }
+
+    #[test]
+    fn rolling_agenda_preserves_elapsed_days_and_rejects_overflow() {
+        use chrono::TimeZone;
+        let tz = chrono_tz::America::New_York;
+        let start = tz.with_ymd_and_hms(2026, 3, 7, 12, 0, 0).unwrap();
+        let end = rolling_end(start, 1).unwrap();
+        assert_eq!((end - start).num_hours(), 24);
+        assert!(rolling_end(start, u32::MAX).is_err());
     }
 }

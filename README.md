@@ -280,6 +280,10 @@ gws drive files create --json '{"name": "report.pdf"}' --upload ./report.pdf
 | `--page-limit <N>`  | Max pages to fetch                             | 10      |
 | `--page-delay <MS>` | Delay between pages                            | 100 ms  |
 
+With `--page-all`, reaching the page limit with another cursor prints a
+warning on stderr. An invalid or repeated cursor stops pagination with an
+error. Pages already written remain available.
+
 ### Google Sheets — Shell Escaping
 
 Sheets ranges use `!` which bash interprets as history expansion. Always wrap values in **single quotes**:
@@ -330,6 +334,9 @@ gws drive --help      # shows +upload …
 | `tasks` | `+open` | Read open tasks across lists for a verified account |
 | `workflow` | `+standup-report` | Today's meetings + open tasks as a standup summary |
 | `workflow` | `+meeting-prep` | Prepare for your next meeting: agenda, attendees, and linked docs |
+| `workflow` | `+search` | Search Gmail, Calendar, Drive, Docs and Sheets for a verified account |
+| `workflow` | `+freebusy` | Check availability across selected calendars |
+| `workflow` | `+calendar-apply` | Preview or apply independent changes to one calendar |
 | `workflow` | `+email-to-task` | Convert a Gmail message into a Google Tasks entry |
 | `workflow` | `+weekly-digest` | Weekly summary: this week's meetings + unread email count |
 | `workflow` | `+file-announce` | Announce a Drive file in a Chat space |
@@ -363,6 +370,180 @@ gws workflow +standup-report
 # Show today's agenda in a specific timezone
 gws calendar +agenda --today --timezone America/New_York
 ```
+
+#### Search Gmail for a verified account
+
+```bash
+gws workflow +search --account reader@example.invalid --services gmail \
+  --query 'is:unread newer_than:7d' --max 50 --group-by-thread --dry-run
+```
+
+Remove `--dry-run` to verify the signed-in email and search. The preview is
+local and omits the email and query. Use a user token authorized for email
+verification and Gmail search (for example, `openid email` and
+`https://www.googleapis.com/auth/gmail.readonly`). Search uses one token
+without writing token caches. Use `--non-interactive` to require silent
+credential access and `--request-timeout-secs N` to limit each HTTP request.
+Set `GOOGLE_WORKSPACE_CLI_LOG=gws::read::timing=debug` for stage durations.
+
+The default limit is 20 matching messages. Search follows pages in Gmail
+order, then fetches From, Subject and Date in batches of up to 50.
+`--ids-only` skips metadata. Grouping keeps only matching messages and
+orders threads by first match. Use `gws gmail +read --id MESSAGE_ID` for
+a body after checking the active account separately.
+
+Inspect `services.gmail` in the JSON report. Only `complete` exits successfully.
+`truncated` means more matches may exist beyond the limit. A `partial` or
+`blocked` report includes errors and a separate truncation flag. Authentication
+errors stop before Gmail. Search and triage reject Model Armor.
+
+`gmail +triage` retains its existing sign-in and success output. It now
+follows pages, preserves message order, warns when capped and returns a
+nonzero status with a JSON report if any reads fail. Its dry run is local.
+
+#### Search Calendar and check availability
+
+```bash
+gws workflow +search --account reader@example.invalid --services gmail,calendar \
+  --query planning --calendar-id primary --date 2026-03-08 --days 2 \
+  --timezone America/New_York --dry-run
+
+gws workflow +freebusy --account reader@example.invalid --calendar-id primary \
+  --calendar-id team@example.invalid --date 2026-03-08 --dry-run
+```
+
+Remove `--dry-run` to verify the account and read Calendar. Use email verification
+and Calendar read access, plus Gmail access when searching both. Each service
+interprets the same query using its own search syntax. For an agenda, select
+`--services calendar` and omit the query. The default Calendar window covers
+today in the verified account's timezone. The date and day count apply only
+to Calendar, with each boundary at local midnight.
+
+Repeat `--calendar-id` to read known IDs directly. Without IDs, search pages
+through CalendarList. It expands recurring events and merges results in start
+order before applying `--max` (20 by default, separately for each service).
+Availability requires IDs and checks up to 50 at once. Inspect
+`services.calendar.errors` before treating an empty schedule as free.
+Incomplete reads exit nonzero. The existing `calendar +agenda` now follows
+all calendar and event pages and reports incomplete reads too.
+
+#### Search files and selected content
+
+```bash
+gws workflow +search --account reader@example.invalid --services drive,docs,sheets \
+  --query planning --folder-id FOLDER_ID --max 10 --dry-run
+
+gws workflow +search --account reader@example.invalid --services docs \
+  --query planning --document-id DOCUMENT_ID --dry-run
+
+gws workflow +search --account reader@example.invalid --services sheets \
+  --query planning --spreadsheet-id SPREADSHEET_ID \
+  --range 'Current!B2:E20' --range 'Archive!A1:C10' --dry-run
+```
+
+Remove `--dry-run` to read. Combine any of the five services in one
+comma-separated list to share account verification. Use a token with email
+verification and read access to each API in the preview. The preview omits
+your account, query, IDs and ranges.
+
+Drive, Docs and Sheets default to Drive index searches. Each returns file
+metadata in `services.<service>.files`. Docs and Sheets filter by file type.
+The default uses Drive's `fullText` search. Use `--name-prefix` for a file name
+prefix, `--folder-id` for direct children or `--drive-id` for a shared drive.
+Drive keeps shortcuts separate. Add `--resolve-shortcuts` to fetch missing
+target metadata. Search results omit resource keys and file links.
+An indexed match can come from metadata, and the index can miss content.
+
+- `--docs-content` searches indexed Docs candidates. Repeat `--document-id`
+  to skip Drive and search known documents directly. Each matching paragraph
+  includes a tab, heading, location and excerpt. The search includes nested
+  tabs and tables in the document body.
+- Repeat `--range` to search bounded A1 ranges in each indexed spreadsheet.
+  Repeat `--spreadsheet-id` to bypass Drive. An unnamed range such as
+  `A1:E20` uses the first visible sheet. Each spreadsheet gets one request
+  for all ranges. Results include cell addresses. Use `--formulas` to
+  search formulas instead of formatted values.
+
+If Sheets returns a smaller rectangle starting at the requested cell, the
+helper keeps matches within `returnedRange` and reports `rangeClipped`.
+Even an empty clipped range makes the read partial and exits nonzero.
+`rangesRead` counts fully covered ranges and `rangesClipped` counts shorter
+ones across spreadsheets. A shifted, expanded or wrong-tab response
+contributes no matches. Missing trailing empty cells within the returned
+bounds are normal.
+
+Content search uses a case-insensitive substring of each paragraph or
+cell and puts hits in `matches`. The per-service `--max` limits both candidate
+files and returned hits (20 each by default). Only `complete` exits zero.
+Check each service's `status`, `truncated` and `errors` before interpreting
+an empty result. A Drive `incompleteSearch` makes the read incomplete even
+when the API returned no files.
+
+#### Track changed IDs for one account
+
+```bash
+gws workflow +changes --account reader@example.invalid --service gmail --baseline --dry-run
+gws workflow +changes --account reader@example.invalid --service gmail --resume < checkpoint.json
+```
+
+Remove `--dry-run` to start tracking. The preview skips stdin and authentication.
+Choose `gmail`, `drive` or `calendar`. For Calendar, include one
+`--calendar-id` (such as `primary`) on both calls. Use a sign-in with verified
+email and read access to the service. The command supports `--non-interactive`
+and `--request-timeout-secs`, requires JSON output and rejects Model Armor.
+
+A baseline returns an empty `changedIds` array and a starting `checkpoint`.
+Gmail and Drive request current cursors. Calendar must page through all
+events, including deleted entries, to obtain a sync token. It requests only
+IDs and pagination fields and discards those initial IDs.
+
+Save only the `checkpoint` object as private JSON for the next call.
+The CLI stores no checkpoint or index. Feed the object to `--resume` on
+stdin with the same account, service and calendar. A scope fingerprint
+detects accidental mix-ups. Use only trusted checkpoints because anyone
+can recompute the fingerprint. Delete your copy to stop tracking.
+
+A complete resume covers only changes visible under the current permissions.
+For Drive, reuse the same credentials, app and permissions. Start a fresh
+baseline if the app or the scopes granted to the sign-in change.
+The result lists distinct message, file or event IDs, including
+IDs that may have been removed or become inaccessible. Drive uses the
+user change feed with its default shared drive settings. Calendar keeps
+recurring series unexpanded. Look up individual IDs for current state.
+Replace the checkpoint only after processing a successful result. On
+failure keep the previous checkpoint and retry. For `resync-required`,
+reconcile any local data separately and establish a fresh baseline.
+A new baseline alone cannot recover changes missing from an expired feed.
+
+#### Preview and apply independent Calendar changes
+
+```bash
+gws workflow +calendar-apply --account reader@example.invalid --calendar-id primary \
+  --operations '[{"op":"patch","id":"abcde","target":"single","sendUpdates":"all","fields":{"summary":"Planning"}}]' \
+  --dry-run
+```
+
+The local preview lists targets and field names without reading events.
+Replace `--dry-run` with `--apply` only after reviewing the input. Applying
+requires email verification and Calendar event write access. Supply one
+calendar and an array of distinct event IDs. Choose `single`, `series` or
+`instance` for each target and `all`, `externalOnly` or `none` for
+`sendUpdates`. Choosing `none` can prevent synchronization with external
+calendars and cause some attendees to lose the event. A series change
+affects the entire series.
+
+- `patch` accepts strings for `summary`, `description` and `location`.
+- `delete` takes no fields.
+- `insert` creates a single event. Supply a stable, unique ID of 5–1024
+  characters from `0-9` and `a-v`. Include `start` and `end` in `fields`,
+  each like `{"dateTime":"2026-03-08T10:00:00Z"}`.
+
+The helper checks recurrence and the current ETag before edits and deletes.
+It skips unchanged patches and rejects combined series and instance changes.
+Batches are independent and can partly succeed. Check every operation when
+the command exits nonzero. A `conflict` needs review. A `reconciled` result
+means a follow-up read found the intended state. For `unknown`, inspect
+Calendar before taking further action. The helper never resends a write.
 
 #### Read open Google Tasks
 

@@ -54,11 +54,15 @@ async fn main() {
     logging::init_logging();
 
     if let Err(err) = run().await {
-        if let Some((report, code)) = helpers::tasks::incomplete_report(&err) {
+        if let Some((report, code)) = helpers::read::incomplete_report(&err) {
             println!("{report:#}");
             std::process::exit(code);
         }
-        print_error_json(&err);
+        if matches!(&err, GwsError::Other(cause) if cause.is::<executor::InvalidPageToken>()) {
+            eprintln!("{err}");
+        } else {
+            print_error_json(&err);
+        }
         std::process::exit(err.exit_code());
     }
 }
@@ -157,6 +161,8 @@ async fn run() -> Result<(), GwsError> {
             description: Some("Cross-service productivity workflows".to_string()),
             ..Default::default()
         }
+    } else if let Some(local) = triage_preview(&api_name, &sub_args) {
+        local
     } else if timeout.is_some() {
         let cache = auth_commands::config_dir().join("cache");
         discovery::fetch_discovery_document_with_timeout(&api_name, &version, Some(&cache), timeout)
@@ -185,7 +191,7 @@ async fn run() -> Result<(), GwsError> {
     })?;
 
     if api_name == "tasks" && matches.subcommand_name() == Some("+open") {
-        helpers::tasks::log_timing("discovery", discovery_elapsed);
+        helpers::read::Timing::Tasks.log("discovery", discovery_elapsed);
     }
 
     // Resolve --format flag
@@ -359,6 +365,32 @@ pub fn parse_service_and_version(
     Ok((api_name, version))
 }
 
+// Select the static command tree even for invalid previews so clap can
+// diagnose them offline. Skip global option values before the command.
+fn triage_preview(service: &str, args: &[String]) -> Option<discovery::RestDescription> {
+    if service != "gmail" || !args.iter().any(|arg| arg == "--dry-run") {
+        return None;
+    }
+    let mut args = args.iter().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--format" | "--sanitize" => {
+                args.next()?;
+            }
+            "--dry-run" => {}
+            "+triage" => {
+                return Some(discovery::RestDescription {
+                    name: service.into(),
+                    ..Default::default()
+                })
+            }
+            _ if arg.starts_with("--format=") || arg.starts_with("--sanitize=") => {}
+            _ => return None,
+        }
+    }
+    None
+}
+
 fn tasks_discovery_timeout(
     service: &str,
     args: &[String],
@@ -378,7 +410,7 @@ fn tasks_discovery_timeout(
     match commands::build_cli(&doc).try_get_matches_from(args) {
         Ok(matches) => Ok(matches
             .subcommand_matches("+open")
-            .and_then(helpers::tasks::request_timeout)),
+            .and_then(helpers::read::request_timeout)),
         Err(e) if e.kind() == clap::error::ErrorKind::DisplayHelp => {
             print!("{e}");
             std::process::exit(0);
@@ -566,6 +598,37 @@ fn is_version_flag(arg: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn triage_preview_is_local_only_for_the_helper() {
+        for (args, expected) in [
+            (vec!["gws", "+triage", "--dry-run"], true),
+            (vec!["gws", "--dry-run", "+triage", "--labels"], true),
+            (vec!["gws", "+triage"], false),
+            (
+                vec!["gws", "--format", "json", "+triage", "--dry-run", "--query"],
+                true,
+            ),
+            (
+                vec!["gws", "--format", "+triage", "--dry-run", "users"],
+                false,
+            ),
+            (
+                vec!["gws", "users", "--dry-run", "--params", "+triage"],
+                false,
+            ),
+        ] {
+            let args: Vec<_> = args.into_iter().map(str::to_owned).collect();
+            assert_eq!(triage_preview("gmail", &args).is_some(), expected);
+            assert!(triage_preview("drive", &args).is_none());
+            if args.last().unwrap() == "--query" {
+                let doc = triage_preview("gmail", &args).unwrap();
+                assert!(commands::build_cli(&doc)
+                    .try_get_matches_from(args)
+                    .is_err());
+            }
+        }
+    }
 
     #[test]
     fn timeout_is_scoped_to_tasks_open() {

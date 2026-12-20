@@ -64,6 +64,7 @@ fn refresh_request(
 pub(crate) async fn read_only_token<F, Fut>(
     client: &reqwest::Client,
     non_interactive: bool,
+    timing: crate::helpers::read::Timing,
     send: F,
 ) -> Result<String, crate::error::GwsError>
 where
@@ -78,36 +79,38 @@ where
     }
     let file = std::env::var("GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE").ok();
     let dir = crate::auth_commands::config_dir();
-    let creds = crate::helpers::tasks::timed(
-        "credentials",
-        load_credentials(
-            file.as_deref(),
-            &dir.join("credentials.enc"),
-            &dir.join("credentials.json"),
-            LoadMode::ReadOnly { non_interactive },
-        ),
-    )
-    .await
-    .map_err(|err| {
-        let message = if let Some(reason) = err.downcast_ref::<credential_store::PreviewError>() {
-            reason.to_string()
-        } else if err.is::<serde_json::Error>()
-            || err
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|e| e.kind() == std::io::ErrorKind::InvalidData)
-        {
-            "Invalid credentials. Check the user credential file format.".into()
-        } else {
-            "Cannot read credentials. Check the selected profile and file permissions.".into()
-        };
-        GwsError::Auth(format!("Tasks read blocked. {message}"))
-    })?;
+    let creds = timing
+        .timed(
+            "credentials",
+            load_credentials(
+                file.as_deref(),
+                &dir.join("credentials.enc"),
+                &dir.join("credentials.json"),
+                LoadMode::ReadOnly { non_interactive },
+            ),
+        )
+        .await
+        .map_err(|err| {
+            let message = if let Some(reason) = err.downcast_ref::<credential_store::PreviewError>()
+            {
+                reason.to_string()
+            } else if err.is::<serde_json::Error>()
+                || err
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::InvalidData)
+            {
+                "Invalid credentials. Check the user credential file format.".into()
+            } else {
+                "Cannot read credentials. Check the selected profile and file permissions.".into()
+            };
+            GwsError::Auth(format!("Workspace read blocked. {message}"))
+        })?;
     let Credential::AuthorizedUser(secret) = creds else {
         return Err(GwsError::Auth(
-            "Tasks read blocked. Use user credentials instead of a service account.".into(),
+            "Workspace read blocked. Use user credentials instead of a service account.".into(),
         ));
     };
-    let response = crate::helpers::tasks::timed(
+    let response = timing.timed(
         "refresh",
         send(refresh_request(
             client,
@@ -119,9 +122,9 @@ where
     .await
     .map_err(|reason| GwsError::Auth(match reason {
         "request failed" | "request timed out" | "rate limited" | "service unavailable" =>
-            "Tasks read blocked. Token refresh unavailable. Check connectivity and retry.",
-        "malformed response" => "Tasks read blocked. Invalid token refresh response.",
-        _ => "Tasks read blocked. Token refresh failed. Check the selected sign-in and authorization.",
+            "Workspace read blocked. Token refresh unavailable. Check connectivity and retry.",
+        "malformed response" => "Workspace read blocked. Invalid token refresh response.",
+        _ => "Workspace read blocked. Token refresh failed. Check the selected sign-in and authorization.",
     }.into()))?;
     serde_json::from_value::<TokenResponse>(response)
         .ok()
@@ -131,7 +134,9 @@ where
                 && !response.access_token.trim().is_empty()
         })
         .map(|response| response.access_token)
-        .ok_or_else(|| GwsError::Auth("Tasks read blocked. Invalid token refresh response.".into()))
+        .ok_or_else(|| {
+            GwsError::Auth("Workspace read blocked. Invalid token refresh response.".into())
+        })
 }
 
 /// Refresh an access token using reqwest (supports HTTP proxy via environment variables).
