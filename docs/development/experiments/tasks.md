@@ -54,4 +54,4 @@ credential-store access or live-account read was established.
 The [testing guide](../TESTING.md) describes synthetic coverage. The
 [proposals](../proposals/tasks.md) and
 [credential-preservation proposal](../proposals/credential-preservation.md)
-remain unapproved.
+capture the options considered before the [decisions](../decisions/README.md).
