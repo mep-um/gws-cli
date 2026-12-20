@@ -72,8 +72,6 @@ fn save_key_file(path: &std::path::Path, b64_key: &str) -> std::io::Result<()> {
     crate::fs_util::atomic_write(path, b64_key.as_bytes())
 }
 fn read_key_file(path: &std::path::Path) -> Option<[u8; 32]> {
-    use base64::{engine::general_purpose::STANDARD, Engine as _};
-
     // Item 4: validate file permissions on read
     #[cfg(unix)]
     {
@@ -82,18 +80,22 @@ fn read_key_file(path: &std::path::Path) -> Option<[u8; 32]> {
             let mode = meta.permissions().mode();
             if mode & 0o077 != 0 {
                 eprintln!(
-                    "Warning: encryption key file {} has overly permissive mode {:04o}. \
-                     Expected 0600. Run: chmod 600 {}",
-                    path.display(),
+                    "Warning: encryption key file has overly permissive mode {:04o}. \
+                     Set permissions on .encryption_key to 0600.",
                     mode & 0o777,
-                    path.display()
                 );
             }
         }
     }
 
     let b64_key = std::fs::read_to_string(path).ok()?;
-    let mut decoded = STANDARD.decode(b64_key.trim()).ok()?;
+    decode_key(b64_key.trim())
+}
+
+fn decode_key(b64_key: &str) -> Option<[u8; 32]> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    let mut decoded = STANDARD.decode(b64_key).ok()?;
     if decoded.len() == 32 {
         let mut arr = [0u8; 32];
         arr.copy_from_slice(&decoded);
@@ -148,7 +150,8 @@ impl KeyringProvider for OsKeyring {
 /// Which backend to use for encryption key storage.
 ///
 /// Controlled by `GOOGLE_WORKSPACE_CLI_KEYRING_BACKEND`:
-/// - `"keyring"` (default): Use OS keyring, fall back to `.encryption_key` file
+/// - `"keyring"` (default): Use the OS keyring only on macOS and Windows.
+///   Other platforms allow fallback to the `.encryption_key` file.
 /// - `"file"`: Use `.encryption_key` file only (for Docker/CI/headless)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum KeyringBackend {
@@ -163,10 +166,10 @@ impl KeyringBackend {
         match lower.as_str() {
             "file" => KeyringBackend::File,
             "keyring" | "" => KeyringBackend::Keyring,
-            other => {
+            _ => {
                 // Item 1: warn on unrecognized values
                 eprintln!(
-                    "Warning: unknown GOOGLE_WORKSPACE_CLI_KEYRING_BACKEND=\"{other}\", \
+                    "Warning: unknown GOOGLE_WORKSPACE_CLI_KEYRING_BACKEND, \
                      defaulting to \"keyring\". Valid values: \"keyring\", \"file\"."
                 );
                 KeyringBackend::Keyring
@@ -183,16 +186,47 @@ impl KeyringBackend {
     }
 }
 
-/// Core key-resolution logic, separated from caching for testability.
-///
-/// When `backend` is `Keyring`:
-///   1. Try keyring → 2. Try file → 3. Generate (save to keyring + file)
-///
-/// When `backend` is `File`:
-///   1. Try file → 2. Generate (save to file only)
-///
-/// The `.encryption_key` file is **never deleted** — it always serves as a
-/// durable fallback for environments where the keyring is ephemeral.
+/// Reading credentials must never create, repair, sync or remove key material.
+fn existing_key(
+    backend: KeyringBackend,
+    provider: &dyn KeyringProvider,
+    key_file: &std::path::Path,
+) -> Option<([u8; 32], KeyringBackend)> {
+    if backend == KeyringBackend::Keyring {
+        if let Some(key) = provider.get_password().ok().and_then(|s| decode_key(&s)) {
+            return Some((key, KeyringBackend::Keyring));
+        }
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        return None;
+    }
+    read_key_file(key_file).map(|key| (key, KeyringBackend::File))
+}
+
+/// Keep the platform's existing backup policy after a successful keyring read.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn maintain_key_file(key_file: &std::path::Path, _key: &[u8; 32]) {
+    if let Err(e) = std::fs::remove_file(key_file) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            eprintln!(
+                "Warning: failed to remove legacy key file at '{}': {e}",
+                key_file.display()
+            );
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn maintain_key_file(key_file: &std::path::Path, key: &[u8; 32]) {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    if let Err(err) = save_key_file(key_file, &STANDARD.encode(key)) {
+        eprintln!(
+            "Warning: failed to sync keyring backup file at '{}': {err}",
+            key_file.display()
+        );
+    }
+}
+
+/// Resolve or create a key for writes and token storage.
 fn resolve_key(
     backend: KeyringBackend,
     provider: &dyn KeyringProvider,
@@ -206,23 +240,9 @@ fn resolve_key(
         {
             match provider.get_password() {
                 Ok(b64_key) => {
-                    if let Ok(decoded) = STANDARD.decode(&b64_key) {
-                        if decoded.len() == 32 {
-                            let mut arr = [0u8; 32];
-                            arr.copy_from_slice(&decoded);
-                            // Cleanup insecure file fallback if it still exists.
-                            // TOCTOU race condition is a known limitation.
-                            if let Err(e) = std::fs::remove_file(key_file) {
-                                if e.kind() != std::io::ErrorKind::NotFound {
-                                    eprintln!(
-                                        "Warning: failed to remove legacy key file at '{}': {}",
-                                        key_file.display(),
-                                        e
-                                    );
-                                }
-                            }
-                            return Ok(arr);
-                        }
+                    if let Some(arr) = decode_key(&b64_key) {
+                        maintain_key_file(key_file, &arr);
+                        return Ok(arr);
                     }
                     // Keyring contained invalid data — fall through to generate new.
                 }
@@ -243,15 +263,7 @@ fn resolve_key(
                     sanitize_for_terminal(&e.to_string())
                 );
             }
-            if let Err(e) = std::fs::remove_file(key_file) {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    eprintln!(
-                        "Warning: failed to remove legacy key file at '{}': {}",
-                        key_file.display(),
-                        e
-                    );
-                }
-            }
+            maintain_key_file(key_file, &key);
             return Ok(key);
         }
 
@@ -261,21 +273,9 @@ fn resolve_key(
             // so we continue to use the file fallback for reliability.
             match provider.get_password() {
                 Ok(b64_key) => {
-                    if let Ok(decoded) = STANDARD.decode(&b64_key) {
-                        if decoded.len() == 32 {
-                            let mut arr = [0u8; 32];
-                            arr.copy_from_slice(&decoded);
-                            // Ensure file backup stays in sync with keyring so
-                            // credentials survive keyring loss (e.g. after OS
-                            // upgrades, container restarts, daemon changes).
-                            if let Err(err) = save_key_file(key_file, &b64_key) {
-                                eprintln!(
-                                    "Warning: failed to sync keyring backup file at '{}': {err}",
-                                    key_file.display()
-                                );
-                            }
-                            return Ok(arr);
-                        }
+                    if let Some(arr) = decode_key(&b64_key) {
+                        maintain_key_file(key_file, &arr);
+                        return Ok(arr);
                     }
                     // Keyring contained invalid data — fall through to file.
                 }
@@ -340,32 +340,36 @@ fn resolve_key(
     }
 }
 
+fn key_source() -> (KeyringBackend, OsKeyring) {
+    #[cfg(not(test))]
+    let backend = KeyringBackend::from_env();
+    #[cfg(test)]
+    let backend = KeyringBackend::File;
+
+    eprintln!("Using keyring backend: {}", backend.as_str());
+    if backend == KeyringBackend::File {
+        return (backend, OsKeyring(None));
+    }
+    let username = std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .unwrap_or_else(|_| "unknown-user".to_string());
+    (backend, OsKeyring::new("gws-cli", &username))
+}
+
+// Credential reads and token storage must use the same key within a command.
+static KEY: OnceLock<[u8; 32]> = OnceLock::new();
+
 /// Returns the encryption key, generating and persisting one if it doesn't exist.
 ///
 /// The key is cached in-process via `OnceLock` so it is only read from disk once.
 /// Backend selection is controlled by `GOOGLE_WORKSPACE_CLI_KEYRING_BACKEND`.
 fn get_or_create_key() -> anyhow::Result<[u8; 32]> {
-    static KEY: OnceLock<[u8; 32]> = OnceLock::new();
-
     if let Some(key) = KEY.get() {
         return Ok(*key);
     }
 
-    #[cfg(not(test))]
-    let backend = KeyringBackend::from_env();
-    #[cfg(test)]
-    let backend = KeyringBackend::File; // Force file to avoid native keychain prompts during test execution
-
-    // Item 5: log which backend was selected
-    eprintln!("Using keyring backend: {}", backend.as_str());
-
-    let username = std::env::var("USER")
-        .or_else(|_| std::env::var("USERNAME"))
-        .unwrap_or_else(|_| "unknown-user".to_string());
-
+    let (backend, provider) = key_source();
     let key_file = crate::auth_commands::config_dir().join(".encryption_key");
-    let provider = OsKeyring::new("gws-cli", &username);
-
     let key = resolve_key(backend, &provider, &key_file)?;
 
     // Cache for subsequent calls within this process.
@@ -381,8 +385,11 @@ fn get_or_create_key() -> anyhow::Result<[u8; 32]> {
 /// Encrypts plaintext bytes using AES-256-GCM with a machine-derived key.
 /// Returns nonce (12 bytes) || ciphertext.
 pub fn encrypt(plaintext: &[u8]) -> anyhow::Result<Vec<u8>> {
-    let key = get_or_create_key()?;
-    let cipher = Aes256Gcm::new_from_slice(&key)
+    encrypt_with_key(plaintext, &get_or_create_key()?)
+}
+
+fn encrypt_with_key(plaintext: &[u8], key: &[u8; 32]) -> anyhow::Result<Vec<u8>> {
+    let cipher = Aes256Gcm::new_from_slice(key)
         .map_err(|e| anyhow::anyhow!("Failed to create cipher: {e}"))?;
 
     let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
@@ -398,23 +405,27 @@ pub fn encrypt(plaintext: &[u8]) -> anyhow::Result<Vec<u8>> {
 
 /// Decrypts data produced by `encrypt()`.
 pub fn decrypt(data: &[u8]) -> anyhow::Result<Vec<u8>> {
+    decrypt_with_key(data, get_or_create_key).map(|(plaintext, _)| plaintext)
+}
+
+fn decrypt_with_key(
+    data: &[u8],
+    get_key: impl FnOnce() -> anyhow::Result<[u8; 32]>,
+) -> anyhow::Result<(Vec<u8>, [u8; 32])> {
     if data.len() < 12 {
         anyhow::bail!("Encrypted data too short");
     }
 
-    let key = get_or_create_key()?;
+    let key = get_key()?;
     let cipher = Aes256Gcm::new_from_slice(&key)
         .map_err(|e| anyhow::anyhow!("Failed to create cipher: {e}"))?;
 
     let nonce = Nonce::from_slice(&data[..12]);
     let plaintext = cipher.decrypt(nonce, &data[12..]).map_err(|_| {
-        anyhow::anyhow!(
-            "Decryption failed. Credentials may have been created on a different machine. \
-                 Run `gws auth logout` and `gws auth login` to re-authenticate."
-        )
+        anyhow::anyhow!("Decryption failed. Check access to the original encryption key.")
     })?;
 
-    Ok(plaintext)
+    Ok((plaintext, key))
 }
 
 /// Returns the name of the active keyring backend for status display.
@@ -455,16 +466,84 @@ pub fn save_encrypted(json: &str) -> anyhow::Result<PathBuf> {
     Ok(path)
 }
 
-/// Loads and decrypts credentials JSON from a specific path.
-pub fn load_encrypted_from_path(path: &std::path::Path) -> anyhow::Result<String> {
-    let data = std::fs::read(path)?;
-    let plaintext = decrypt(&data)?;
-    Ok(String::from_utf8(plaintext)?)
+pub struct LoadedCredentials {
+    pub content: String,
+    fresh_keyring_key: Option<[u8; 32]>,
 }
 
-/// Loads and decrypts credentials JSON from the default encrypted file.
+impl LoadedCredentials {
+    /// Call only once the decrypted contents have been parsed successfully.
+    pub fn finish(self, path: &std::path::Path) {
+        if let Some(key) = self.fresh_keyring_key {
+            maintain_key_file(&path.with_file_name(".encryption_key"), &key);
+        }
+    }
+}
+
+/// Loads and decrypts credentials JSON from a specific path.
+pub fn load_encrypted_from_path(path: &std::path::Path) -> anyhow::Result<LoadedCredentials> {
+    #[cfg(not(test))]
+    let cache = &KEY;
+    // Each test fixture owns its key, independent of the process-wide token cache.
+    #[cfg(test)]
+    let cache = &OnceLock::new();
+    load_with_cache(path, cache)
+}
+
+fn load_with_cache(
+    path: &std::path::Path,
+    cache: &OnceLock<[u8; 32]>,
+) -> anyhow::Result<LoadedCredentials> {
+    let data = std::fs::read(path)?;
+    decrypt_credentials(&data, cache, || {
+        let (backend, provider) = key_source();
+        existing_key(backend, &provider, &path.with_file_name(".encryption_key"))
+    })
+}
+
+fn decrypt_credentials(
+    data: &[u8],
+    cache: &OnceLock<[u8; 32]>,
+    lookup: impl FnOnce() -> Option<([u8; 32], KeyringBackend)>,
+) -> anyhow::Result<LoadedCredentials> {
+    let mut from_keyring = false;
+    let (plaintext, key) = decrypt_with_key(data, || {
+        if let Some(key) = cache.get() {
+            return Ok(*key);
+        }
+        let (key, source) =
+            lookup().ok_or_else(|| anyhow::anyhow!("Encryption key unavailable"))?;
+        from_keyring = source == KeyringBackend::Keyring;
+        Ok(key)
+    })?;
+    let content = String::from_utf8(plaintext)?;
+    let fresh = cache.set(key).is_ok();
+    Ok(LoadedCredentials {
+        content,
+        fresh_keyring_key: (fresh && from_keyring).then_some(key),
+    })
+}
+
+/// Status, export and setup previews must not prime the key cache for a later login.
 pub fn load_encrypted() -> anyhow::Result<String> {
-    load_encrypted_from_path(&encrypted_credentials_path())
+    preview_credentials(&encrypted_credentials_path())
+}
+
+fn preview_credentials(path: &std::path::Path) -> anyhow::Result<String> {
+    Ok(load_with_cache(path, &OnceLock::new())?.content)
+}
+
+/// Create a self-contained encrypted fixture without using the process-wide key cache.
+#[cfg(test)]
+pub(crate) fn write_test_credentials(path: &std::path::Path, content: &[u8]) {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let key = generate_random_key();
+    save_key_file(
+        &path.with_file_name(".encryption_key"),
+        &STANDARD.encode(key),
+    )
+    .unwrap();
+    std::fs::write(path, encrypt_with_key(content, &key).unwrap()).unwrap();
 }
 
 #[cfg(test)]
@@ -562,6 +641,89 @@ mod tests {
         let path = dir.join(".encryption_key");
         std::fs::write(&path, STANDARD.encode(key)).unwrap();
         (key, path)
+    }
+
+    #[test]
+    fn previews_use_the_current_fixture_key_without_sharing_a_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("credentials.enc");
+        write_test_credentials(&path, b"first");
+        assert_eq!(preview_credentials(&path).unwrap(), "first");
+        write_test_credentials(&path, b"second");
+        assert_eq!(preview_credentials(&path).unwrap(), "second");
+    }
+
+    #[test]
+    fn credential_reads_cache_only_a_verified_key() {
+        let cache = OnceLock::new();
+        let key = [7u8; 32];
+        let data = encrypt_with_key(b"{}", &key).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".encryption_key");
+        let missing = MockKeyring::no_entry();
+        assert!(decrypt_credentials(&data, &cache, || {
+            existing_key(KeyringBackend::Keyring, &missing, &path)
+        })
+        .is_err());
+        assert!(!path.exists());
+        assert!(missing.last_set.borrow().is_none());
+        assert!(
+            decrypt_credentials(&data, &cache, || Some(([8u8; 32], KeyringBackend::Keyring)))
+                .is_err()
+        );
+        assert!(cache.get().is_none());
+
+        let enc = dir.path().join("credentials.enc");
+        std::fs::write(&path, b"legacy").unwrap();
+        let loaded =
+            decrypt_credentials(&data, &cache, || Some((key, KeyringBackend::Keyring))).unwrap();
+        assert_eq!(loaded.content, "{}");
+        assert_eq!(cache.get(), Some(&key));
+        assert_eq!(std::fs::read(&path).unwrap(), b"legacy");
+        loaded.finish(&enc);
+        if cfg!(any(target_os = "macos", target_os = "windows")) {
+            assert!(!path.exists());
+        } else {
+            assert_eq!(read_key_file(&path), Some(key));
+        }
+        std::fs::write(&path, b"untouched").unwrap();
+        let cached = decrypt_credentials(&data, &cache, || panic!("second key lookup")).unwrap();
+        assert_eq!(cached.content, "{}");
+        cached.finish(&enc);
+        assert_eq!(std::fs::read(&path).unwrap(), b"untouched");
+    }
+
+    #[test]
+    fn existing_key_keeps_legacy_file_and_keyring_unchanged() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let dir = tempfile::tempdir().unwrap();
+        let (file_key, path) = write_test_key(dir.path());
+        let original = std::fs::read(&path).unwrap();
+        let native_key = [7u8; 32];
+        let provider = MockKeyring::with_password(&STANDARD.encode(native_key));
+        assert_eq!(
+            existing_key(KeyringBackend::Keyring, &provider, &path),
+            Some((native_key, KeyringBackend::Keyring))
+        );
+        assert_eq!(
+            existing_key(KeyringBackend::File, &provider, &path),
+            Some((file_key, KeyringBackend::File))
+        );
+        assert!(provider.last_set.borrow().is_none());
+        for provider in [
+            MockKeyring::no_entry(),
+            MockKeyring::platform_error(),
+            MockKeyring::with_password("invalid"),
+        ] {
+            let key = existing_key(KeyringBackend::Keyring, &provider, &path);
+            if cfg!(any(target_os = "macos", target_os = "windows")) {
+                assert_eq!(key, None);
+            } else {
+                assert_eq!(key, Some((file_key, KeyringBackend::File)));
+            }
+            assert!(provider.last_set.borrow().is_none());
+        }
+        assert_eq!(std::fs::read(path).unwrap(), original);
     }
 
     // ---- Backend::Keyring tests ----

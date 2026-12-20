@@ -351,42 +351,26 @@ async fn load_credentials_inner(
         );
     }
 
-    // 2. Encrypted credentials
-    if enc_path.exists() {
-        match credential_store::load_encrypted_from_path(enc_path) {
-            Ok(json_str) => {
-                return parse_credential_file(enc_path, &json_str).await;
-            }
-            Err(e) => {
-                // Decryption failed — the encryption key likely changed (e.g. after
-                // an upgrade that migrated keys between keyring and file storage).
-                // Remove the stale file so the next `gws auth login` starts fresh,
-                // and fall through to other credential sources (plaintext, ADC).
-                eprintln!(
-                    "Warning: removing undecryptable credentials file ({}): {e:#}",
-                    enc_path.display()
-                );
-                if let Err(err) = tokio::fs::remove_file(enc_path).await {
-                    eprintln!(
-                        "Warning: failed to remove stale credentials file '{}': {err}",
-                        enc_path.display()
-                    );
-                }
-                // Also remove stale token caches that used the old key.
-                for cache_file in ["token_cache.json", "sa_token_cache.json"] {
-                    let path = enc_path.with_file_name(cache_file);
-                    if let Err(err) = tokio::fs::remove_file(&path).await {
-                        if err.kind() != std::io::ErrorKind::NotFound {
-                            eprintln!(
-                                "Warning: failed to remove stale token cache '{}': {err}",
-                                path.display()
-                            );
-                        }
-                    }
-                }
-                // Fall through to remaining credential sources below.
-            }
+    // Only a missing entry permits fallback. Following symlinks here would
+    // mistake a broken link for an absent credential and could switch accounts.
+    let encrypted_error = || {
+        anyhow::anyhow!(
+            "Could not load encrypted credentials. Check file permissions and access to the \
+         original encryption key, or set GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE explicitly."
+        )
+    };
+    match enc_path.symlink_metadata() {
+        Ok(_) => {
+            let loaded = credential_store::load_encrypted_from_path(enc_path)
+                .map_err(|_| encrypted_error())?;
+            let credential = parse_credential_file(enc_path, &loaded.content)
+                .await
+                .map_err(|_| encrypted_error())?;
+            loaded.finish(enc_path);
+            return Ok(credential);
         }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(encrypted_error()),
     }
 
     // 3. Plaintext credentials at default path (AuthorizedUser)
@@ -763,12 +747,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let enc_path = dir.path().join("credentials.enc");
 
-        // Isolate global config dir to prevent races with other tests
-        std::env::set_var("GOOGLE_WORKSPACE_CLI_CONFIG_DIR", dir.path());
-
-        // Encrypt and write
-        let encrypted = crate::credential_store::encrypt(json.as_bytes()).unwrap();
-        std::fs::write(&enc_path, &encrypted).unwrap();
+        credential_store::write_test_credentials(&enc_path, json.as_bytes());
 
         let res = load_credentials_inner(None, &enc_path, &PathBuf::from("/does/not/exist"))
             .await
@@ -804,8 +783,7 @@ mod tests {
         let enc_path = dir.path().join("credentials.enc");
         let plain_path = dir.path().join("credentials.json");
 
-        let encrypted = crate::credential_store::encrypt(enc_json.as_bytes()).unwrap();
-        std::fs::write(&enc_path, &encrypted).unwrap();
+        credential_store::write_test_credentials(&enc_path, enc_json.as_bytes());
         std::fs::write(&plain_path, plain_json).unwrap();
 
         let res = load_credentials_inner(None, &enc_path, &plain_path)
@@ -823,77 +801,131 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn test_load_credentials_corrupt_encrypted_file_is_removed() {
-        // When credentials.enc cannot be decrypted, the file should be removed
-        // automatically and the function should fall through to other sources.
-        let tmp = tempfile::tempdir().unwrap();
-        let _home_guard = EnvVarGuard::set("HOME", tmp.path());
-        let _adc_guard = EnvVarGuard::remove("GOOGLE_APPLICATION_CREDENTIALS");
+    const FALLBACK: &str = r#"{
+        "client_id": "fallback_id",
+        "client_secret": "fallback_secret",
+        "refresh_token": "fallback_refresh",
+        "type": "authorized_user"
+    }"#;
 
-        let dir = tempfile::tempdir().unwrap();
-        let enc_path = dir.path().join("credentials.enc");
-
-        // Write garbage data that cannot be decrypted.
-        tokio::fs::write(&enc_path, b"not-valid-encrypted-data-at-all-1234567890")
-            .await
-            .unwrap();
-        assert!(enc_path.exists());
-
-        let result =
-            load_credentials_inner(None, &enc_path, &PathBuf::from("/does/not/exist")).await;
-
-        // Should fall through to "No credentials found" (not a decryption error).
-        assert!(result.is_err());
-        let msg = result.unwrap_err().to_string();
-        assert!(
-            msg.contains("No credentials found"),
-            "Should fall through to final error, got: {msg}"
-        );
-        assert!(
-            !enc_path.exists(),
-            "Stale credentials.enc must be removed after decryption failure"
-        );
+    async fn assert_encrypted_error(enc: &std::path::Path, plain: &std::path::Path) {
+        let result = load_credentials_inner(None, enc, plain).await;
+        let Err(err) = result else {
+            panic!("must not use fallback credentials")
+        };
+        let message = format!("{err:#}");
+        assert!(message.contains("encrypted credentials"));
+        assert!(message.contains("key"));
+        assert!(!message.contains("logout"));
+        assert!(!message.contains("No credentials found"));
+        assert!(!message.contains("private-marker"));
+        assert!(!message.contains(&enc.display().to_string()));
+        assert_eq!(err.chain().count(), 1);
     }
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn test_load_credentials_corrupt_encrypted_falls_through_to_plaintext() {
-        // When credentials.enc is corrupt but a valid plaintext file exists,
-        // the function should fall through and use the plaintext credentials.
+    async fn test_load_credentials_corrupt_encrypted_preserves_files() {
         let dir = tempfile::tempdir().unwrap();
-        let enc_path = dir.path().join("credentials.enc");
-        let plain_path = dir.path().join("credentials.json");
+        let _home = EnvVarGuard::set("HOME", dir.path());
+        let _adc = EnvVarGuard::remove("GOOGLE_APPLICATION_CREDENTIALS");
+        let enc = dir.path().join("credentials.enc");
+        let plain = dir.path().join("credentials.json");
+        let key = dir.path().join(".encryption_key");
+        credential_store::write_test_credentials(&enc, FALLBACK.as_bytes());
+        let original_key = std::fs::read(&key).unwrap();
+        let mut data = std::fs::read(&enc).unwrap();
+        data[12] ^= 1;
+        std::fs::write(&enc, &data).unwrap();
+        let user_cache = dir.path().join("token_cache.json");
+        let service_cache = dir.path().join("sa_token_cache.json");
+        std::fs::write(&user_cache, b"user cache").unwrap();
+        std::fs::write(&service_cache, b"service cache").unwrap();
 
-        // Write garbage encrypted data.
-        tokio::fs::write(&enc_path, b"not-valid-encrypted-data-at-all-1234567890")
+        assert_encrypted_error(&enc, &plain).await;
+        assert_eq!(std::fs::read(&key).unwrap(), original_key);
+        std::fs::write(&key, b"invalid key").unwrap();
+        assert_encrypted_error(&enc, &plain).await;
+        assert_eq!(std::fs::read(&key).unwrap(), b"invalid key");
+        std::fs::remove_file(&key).unwrap();
+        assert_encrypted_error(&enc, &plain).await;
+        assert!(!key.exists());
+        assert_eq!(std::fs::read(&enc).unwrap(), data);
+        assert_eq!(std::fs::read(&user_cache).unwrap(), b"user cache");
+        assert_eq!(std::fs::read(&service_cache).unwrap(), b"service cache");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn test_load_credentials_corrupt_encrypted_blocks_fallbacks() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = EnvVarGuard::set("HOME", dir.path());
+        let _adc = EnvVarGuard::remove("GOOGLE_APPLICATION_CREDENTIALS");
+        let enc = dir.path().join("credentials.enc");
+        let plain = dir.path().join("credentials.json");
+        std::fs::write(&enc, b"bad").unwrap();
+        std::fs::write(&plain, FALLBACK).unwrap();
+        assert_encrypted_error(&enc, &plain).await;
+        let explicit = load_credentials_inner(plain.to_str(), &enc, &plain)
             .await
             .unwrap();
-
-        // Write valid plaintext credentials.
-        let plain_json = r#"{
-            "client_id": "fallback_id",
-            "client_secret": "fallback_secret",
-            "refresh_token": "fallback_refresh",
-            "type": "authorized_user"
-        }"#;
-        tokio::fs::write(&plain_path, plain_json).await.unwrap();
-
-        let res = load_credentials_inner(None, &enc_path, &plain_path)
-            .await
-            .unwrap();
-
-        match res {
-            Credential::AuthorizedUser(secret) => {
-                assert_eq!(
-                    secret.client_id, "fallback_id",
-                    "Should fall through to plaintext credentials"
-                );
-            }
-            _ => panic!("Expected AuthorizedUser from plaintext fallback"),
+        assert!(
+            matches!(explicit, Credential::AuthorizedUser(user) if user.client_id == "fallback_id")
+        );
+        let missing = dir.path().join("missing.json");
+        {
+            let _adc = EnvVarGuard::set("GOOGLE_APPLICATION_CREDENTIALS", &plain);
+            assert_encrypted_error(&enc, &missing).await;
         }
-        assert!(!enc_path.exists(), "Stale credentials.enc must be removed");
+        #[cfg(unix)]
+        {
+            let adc = adc_well_known_path().unwrap();
+            assert!(adc.starts_with(dir.path()));
+            std::fs::create_dir_all(adc.parent().unwrap()).unwrap();
+            std::fs::write(&adc, FALLBACK).unwrap();
+            assert_encrypted_error(&enc, &missing).await;
+            std::fs::remove_file(&enc).unwrap();
+            assert!(load_credentials_inner(None, &enc, &missing).await.is_ok());
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn test_load_credentials_unreadable_encrypted_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("credentials.json");
+        let enc = dir.path().join("credentials.enc");
+        std::fs::write(&plain, FALLBACK).unwrap();
+        std::fs::create_dir(&enc).unwrap();
+        assert_encrypted_error(&enc, &plain).await;
+        #[cfg(unix)]
+        {
+            // A regular file as parent makes inspection fail with ENOTDIR.
+            assert_encrypted_error(&plain.join("credentials.enc"), &plain).await;
+            let link = dir.path().join("broken");
+            std::os::unix::fs::symlink(dir.path().join("missing"), &link).unwrap();
+            assert_encrypted_error(&link, &plain).await;
+            assert!(link.is_symlink());
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn test_load_credentials_invalid_encrypted_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let enc = dir.path().join("credentials.enc");
+        let plain = dir.path().join("credentials.json");
+        std::fs::write(&plain, FALLBACK).unwrap();
+        for content in [
+            b"\xff".as_slice(),
+            b"private-marker",
+            br#"{"client_id":"private-marker"}"#,
+        ] {
+            credential_store::write_test_credentials(&enc, content);
+            let data = std::fs::read(&enc).unwrap();
+            assert_encrypted_error(&enc, &plain).await;
+            assert_eq!(std::fs::read(&enc).unwrap(), data);
+        }
     }
 
     #[tokio::test]
