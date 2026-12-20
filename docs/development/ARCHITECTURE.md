@@ -1,0 +1,53 @@
+# Architecture
+
+## Current CLI
+
+The CLI builds most API commands from Google's Discovery documents at runtime.
+The service registry maps `tasks` to the Tasks API in
+[`services.rs`](../../crates/google-workspace/src/services.rs). Discovery
+documents are fetched and parsed in
+[`discovery.rs`](../../crates/google-workspace/src/discovery.rs), then
+[`commands.rs`](../../crates/google-workspace-cli/src/commands.rs) builds the
+command tree. [`main.rs`](../../crates/google-workspace-cli/src/main.rs)
+resolves the method and delegates request execution to
+[`executor.rs`](../../crates/google-workspace-cli/src/executor.rs).
+
+The existing `--page-all` option follows continuation tokens for one API method
+call and emits one JSON record per page. Its default page cap is ten, so a
+response with a continuation token after page ten is not a complete read. It
+does not coordinate task-list discovery with a separate paginated task request
+for each list. The current helper set contains no consolidated Tasks reader.
+The existing helpers are documented in
+[`src/helpers/README.md`](../../crates/google-workspace-cli/src/helpers/README.md).
+
+The CLI caches Discovery documents for 24 hours. In
+[`auth.rs`](../../crates/google-workspace-cli/src/auth.rs),
+authorized-user credentials use `reqwest` to refresh when a proxy is
+configured. Without a proxy, the OAuth library's encrypted token storage can
+cache the token. Starting a process for each list can repeat token work on the
+proxy-enabled path. The reported request latency does not show how much time
+belongs to the proxy, token refresh, or the Google API.
+
+The [`+standup-report` helper](../../crates/google-workspace-cli/src/helpers/workflows.rs)
+makes one request for the `@default` task list. It can emit a warning and
+report a zero count when that request or its output is unavailable. That count
+does not show that other lists or assigned work were checked.
+
+## Authentication and stored state
+
+[`auth.rs`](../../crates/google-workspace-cli/src/auth.rs) chooses a token and
+credential source. [`credential_store.rs`](../../crates/google-workspace-cli/src/credential_store.rs)
+resolves encryption keys and reads or writes encrypted credentials. The current
+credential loader attempts to remove the encrypted credential file and both
+token caches on any error loading the encrypted file, including a keyring
+access failure. It can then try plaintext credentials or Application Default
+Credentials. The [token cache](../../crates/google-workspace-cli/src/token_storage.rs)
+uses scopes as its lookup key within a profile.
+
+## Proposed Tasks work
+
+The current command surface is schema-driven. A consolidated read would need to
+orchestrate account verification, list discovery, and task retrieval across
+pages. The design remains open. See the [Tasks proposal](proposals/tasks.md)
+and [credential-preservation proposal](proposals/credential-preservation.md)
+for candidate behavior and unresolved choices.

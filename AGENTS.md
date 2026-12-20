@@ -1,5 +1,49 @@
 # AGENTS.md
 
+## Maintaining this fork
+
+Start with the [development guide](docs/development/README.md). The
+maintained branch is `fork`, based on upstream `v0.22.5` (`705fb0ec`).
+Keep `main` aligned with upstream. The upstream guidance below still applies.
+
+- Target [the fork](https://github.com/mep-um/gws-cli) (`origin`) for changes
+  unless explicitly asked to contribute [upstream](https://github.com/googleworkspace/cli).
+- Check related upstream issues and fixes before designing a change. Evaluate
+  upgrades on a separate branch and compare behavior against the current
+  base. See [upstream maintenance](docs/development/UPSTREAM.md).
+- Build in the checkout. Preserve the installed CLI and existing sign-ins.
+  Installation, signing, native credential store access and live account
+  access each require explicit approval.
+
+### Public documentation
+
+Commit project instructions (`AGENTS.md`) and development documentation
+(`docs/development/`) to the public fork alongside the code. Write for
+contributors who have no knowledge of a maintainer's local setup.
+
+Before committing, review the diff for personal or machine-specific details.
+Use repository-relative paths and synthetic examples. Keep instructions
+specific to one machine, real account identifiers, private notes, and
+secrets out of the repository.
+
+Keep [TODO.md](docs/development/TODO.md) focused on observable problems
+and their impact. Record experimental evidence, proposals and accepted
+decisions separately in [docs/development/](docs/development/README.md).
+
+### Safe development and Tasks reads
+
+Follow the [testing guide](docs/development/TESTING.md) before running
+the checks below. Isolate the home and configuration directories. Use
+synthetic profiles, fake credentials and mocked Google responses in
+automated tests. Keep real data and response bodies out of fixtures and logs.
+
+For an on-demand Tasks read, verify the selected account before listing
+anything. Distinguish complete empty results from partial or blocked reads
+and report unread lists. Preserve credentials, keys and token caches on
+failure. Before using a saved account, verify native access by having the
+intended executable read a disposable item. An access list alone cannot
+establish that the read works.
+
 ## Project Overview
 
 `gws` is a Rust CLI tool for interacting with Google Workspace APIs. It dynamically generates its command surface at runtime by parsing Google Discovery Service JSON documents.
@@ -33,7 +77,7 @@ Every PR must include a changeset file. Create one at `.changeset/<descriptive-n
 Brief description of the change
 ```
 
-Use `patch` for fixes/chores, `minor` for new features, `major` for breaking changes. The CI policy check will fail without a changeset.
+Use `patch` for fixes/chores, `minor` for new features, `major` for breaking changes. Follow the changeset rule even when the CI policy check skips a PR.
 
 ## Architecture
 
@@ -122,7 +166,7 @@ if let Some(output_dir) = matches.get_one::<String>("output-dir") {
 }
 ```
 
-### URL Encoding (`crates/google-workspace-cli/src/helpers/mod.rs`)
+### URL Encoding (`crates/google-workspace/src/validate.rs`)
 
 User-supplied values embedded in URL **path segments** must be percent-encoded. Use the shared helper:
 
@@ -130,7 +174,7 @@ User-supplied values embedded in URL **path segments** must be percent-encoded. 
 // CORRECT — encodes slashes, spaces, and special characters
 let url = format!(
     "https://www.googleapis.com/drive/v3/files/{}",
-    crate::helpers::encode_path_segment(file_id),
+    crate::validate::encode_path_segment(file_id),
 );
 
 // WRONG — raw user input in URL path
@@ -147,7 +191,7 @@ client.get(url).query(&[("q", user_query)]).send().await?;
 let url = format!("{}?q={}", base_url, user_query);
 ```
 
-### Resource Name Validation (`crates/google-workspace-cli/src/helpers/mod.rs`)
+### Resource Name Validation (`crates/google-workspace/src/validate.rs`)
 
 When a user-supplied string is used as a GCP resource identifier (project ID, topic name, space name, etc.) that gets embedded in a URL path, validate it first:
 
@@ -199,7 +243,7 @@ See [`src/helpers/README.md`](crates/google-workspace-cli/src/helpers/README.md)
 |---|---|
 | `GOOGLE_WORKSPACE_CLI_TOKEN` | Pre-obtained OAuth2 access token (highest priority; bypasses all credential file loading) |
 | `GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE` | Path to OAuth credentials JSON (no default; if unset, falls back to encrypted credentials in `~/.config/gws/`) |
-| `GOOGLE_WORKSPACE_CLI_KEYRING_BACKEND` | Keyring backend: `keyring` (default, uses OS keyring with file fallback) or `file` (file only, for Docker/CI/headless) |
+| `GOOGLE_WORKSPACE_CLI_KEYRING_BACKEND` | `keyring` (default) uses native storage on macOS and Windows and supports file fallback on Linux. `file` uses only file storage. |
 
 | `GOOGLE_APPLICATION_CREDENTIALS` | Standard Google ADC path; used as fallback when no gws-specific credentials are configured |
 
