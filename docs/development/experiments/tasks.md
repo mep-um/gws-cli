@@ -43,6 +43,20 @@ and parsing. It cannot count prompts or attribute time to individual
 dialogs. This result locates the delay for these reads only. Earlier
 proxy-related observations remain unexplained.
 
+## Keychain access across a signed upgrade
+
+In an [offline upgrade check](../TESTING.md#checking-access-across-a-signed-upgrade)
+on macOS, locally signed copies of `2e14ae2` and `28c937f` satisfied each
+other's designated code requirement. Their code hashes differed. The
+candidate replaced the earlier executable at the same path.
+
+Both builds decrypted the same synthetic profile on the first read and
+on relaunch. The operator saw two prompts during the sequence. Each build's
+first read took longer than its repeat, consistent with one prompt per
+build. The timing cannot identify which read triggered each prompt.
+The check did not establish unattended access across upgrades. Decryption
+failed as expected before creating the disposable item and after removal.
+
 ## Earlier exploratory work
 
 The following observations and fixture reports predate this checkout.
