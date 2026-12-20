@@ -42,6 +42,7 @@ const USERINFO: &str = "https://openidconnect.googleapis.com/v1/userinfo";
 const TASKS: &str = "https://tasks.googleapis.com/tasks/v1";
 const RATE_LIMITED: &str = "rate limited";
 const REJECTED: &str = "access token rejected";
+const TIMEOUT: &str = "request timed out";
 const MALFORMED: &str = "malformed response";
 
 pub struct TasksHelper;
@@ -59,11 +60,22 @@ pub(crate) fn incomplete_report(error: &GwsError) -> Option<(&Value, i32)> {
         .map(|report| (&report.0, GwsError::EXIT_CODE_API))
 }
 
+pub(crate) fn request_timeout(args: &ArgMatches) -> Option<std::time::Duration> {
+    args.get_one::<u32>("request-timeout-secs")
+        .map(|&seconds| std::time::Duration::from_secs(seconds.into()))
+}
+
 impl Helper for TasksHelper {
     fn inject_commands(&self, cmd: Command, _: &RestDescription) -> Command {
         cmd.subcommand(
             Command::new("+open")
                 .about("Read open tasks for a verified account as JSON")
+                .arg(Arg::new("non-interactive").long("non-interactive")
+                    .action(clap::ArgAction::SetTrue)
+                    .help("Prevent Keychain prompts and fail if a silent read is unavailable"))
+                .arg(Arg::new("request-timeout-secs").long("request-timeout-secs")
+                    .value_parser(clap::value_parser!(u32).range(1..))
+                    .help("Limit each HTTP request including Discovery and response body to this many seconds"))
                 .arg(
                     Arg::new("account")
                         .long("account")
@@ -126,23 +138,33 @@ impl Helper for TasksHelper {
                 println!("{plan}");
                 return Ok(true);
             }
-            let client = client::client_builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .map_err(|_| {
-                    GwsError::Auth("Tasks read blocked. Cannot initialize HTTP client.".into())
-                })?;
-            let report = read(&client, &Google, account, list).await?;
-            if report["status"] != "complete" {
-                return Err(GwsError::Other(IncompleteRead(report).into()));
-            }
+            let client = tasks_client(request_timeout(args))?;
+            let (_, report) = verified_read(
+                &client,
+                &Google,
+                account,
+                list,
+                args.get_flag("non-interactive"),
+            )
+            .await?;
+            let report = require_complete(report)?;
             println!("{report:#}");
             Ok(true)
         })
     }
 }
 
-fn valid_account(email: &str) -> bool {
+pub(super) fn tasks_client(timeout: Option<std::time::Duration>) -> Result<Client, GwsError> {
+    let mut builder = client::client_builder().redirect(reqwest::redirect::Policy::none());
+    if let Some(limit) = timeout {
+        builder = builder.timeout(limit);
+    }
+    builder
+        .build()
+        .map_err(|_| GwsError::Auth("Tasks read blocked. Cannot initialize HTTP client.".into()))
+}
+
+pub(super) fn valid_account(email: &str) -> bool {
     let Some((local, domain)) = email.split_once('@') else {
         return false;
     };
@@ -183,10 +205,24 @@ struct Google;
 
 impl Transport for Google {
     async fn batch(&self, request: RequestBuilder) -> batch::Envelope {
-        let request = request.try_clone().ok_or("invalid request")?;
-        let response = client::send_with_retry(|| request.try_clone().expect("buffered batch"))
-            .await
-            .map_err(|_| "request failed")?;
+        // One send here. The reader owns the shared envelope and part budget.
+        let response = request.send().await.map_err(|e| {
+            if e.is_timeout() {
+                batch::Failure::Retry(TIMEOUT, None)
+            } else if e.is_connect() {
+                batch::Failure::Retry("request failed", None)
+            } else {
+                batch::Failure::Stop("request failed")
+            }
+        })?;
+        if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            let after = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            return Err(batch::Failure::Retry("batch rate limited", after));
+        }
         batch::check_envelope_status(response.status().as_u16())?;
         let content_type = response
             .headers()
@@ -196,7 +232,11 @@ impl Transport for Google {
             .to_owned();
         Ok((
             content_type,
-            response.bytes().await.map_err(|_| MALFORMED)?.to_vec(),
+            response
+                .bytes()
+                .await
+                .map_err(|e| if e.is_timeout() { TIMEOUT } else { MALFORMED })?
+                .to_vec(),
         ))
     }
 
@@ -208,9 +248,21 @@ impl Transport for Google {
         } else {
             request.send().await
         }
-        .map_err(|_| "request failed")?;
+        .map_err(|e| {
+            if e.is_timeout() {
+                "request timed out"
+            } else {
+                "request failed"
+            }
+        })?;
         check_status(response.status().as_u16())?;
-        response.json().await.map_err(|_| MALFORMED)
+        response.json().await.map_err(|e| {
+            if e.is_timeout() {
+                "request timed out"
+            } else {
+                MALFORMED
+            }
+        })
     }
 }
 
@@ -221,18 +273,25 @@ fn check_status(status: u16) -> Result<(), &'static str> {
         403 => Err("access denied"),
         404 => Err("list not found"),
         429 => Err(RATE_LIMITED),
+        500..=599 => Err("service unavailable"),
         _ => Err("unexpected HTTP status"),
     }
 }
 
-async fn read(
+async fn verified_read(
     client: &Client,
     transport: &impl Transport,
     account: &str,
     list: Option<&str>,
-) -> Result<Value, GwsError> {
-    let token = auth::read_only_token(client, |request| async {
-        transport.send(request, false).await.ok()
+    non_interactive: bool,
+) -> Result<(String, Value), GwsError> {
+    if !valid_account(account) {
+        return Err(GwsError::Validation(
+            "Provide a valid --account email.".into(),
+        ));
+    }
+    let token = auth::read_only_token(client, non_interactive, |request| async {
+        transport.send(request, false).await
     })
     .await?;
     if !token.bytes().all(|b| b.is_ascii_graphic()) {
@@ -245,27 +304,105 @@ async fn read(
         transport.send(client.get(USERINFO).bearer_auth(&token), true),
     )
     .await
-    .map_err(|_| {
+    .map_err(|reason| {
         GwsError::Auth(
-            "Tasks read blocked. Cannot verify identity. Check token validity and email scope."
-                .into(),
+            match reason {
+                REJECTED => {
+                    "Tasks read blocked. UserInfo rejected the access token. Check the sign-in."
+                }
+                "request failed" | "request timed out" | "service unavailable" | RATE_LIMITED => {
+                    "Tasks read blocked. UserInfo unavailable. Check connectivity and retry."
+                }
+                _ => "Tasks read blocked. Cannot verify identity. Check the email scope.",
+            }
+            .into(),
         )
     })?;
-    if identity["email_verified"] != true
-        || !identity["email"]
-            .as_str()
-            .is_some_and(|email| email.eq_ignore_ascii_case(account))
-    {
+    let Some(email) = identity["email"]
+        .as_str()
+        .filter(|email| valid_account(email) && identity["email_verified"] == true)
+    else {
         return Err(GwsError::Auth(
-            "Tasks read blocked. Verified email missing or does not match --account.".into(),
+            "Tasks read blocked. Verified email missing. Check the email scope.".into(),
+        ));
+    };
+    if !email.eq_ignore_ascii_case(account) {
+        return Err(GwsError::Auth(
+            "Tasks read blocked. Verified email does not match --account.".into(),
         ));
     }
-    let quota_project = auth::get_quota_project();
+    let quota = auth::get_quota_project();
+    let report = scan(client, transport, &token, list, quota.as_deref()).await;
+    Ok((token, report))
+}
+
+fn require_complete(report: Value) -> Result<Value, GwsError> {
+    if report["status"] != "complete" {
+        return Err(GwsError::Other(IncompleteRead(report).into()));
+    }
+    Ok(report)
+}
+
+pub(super) async fn standup_tasks(
+    client: &Client,
+    account: Option<&str>,
+) -> Result<(String, Vec<Value>), GwsError> {
+    standup_read(client, &Google, account).await
+}
+
+async fn standup_read(
+    client: &Client,
+    transport: &impl Transport,
+    account: Option<&str>,
+) -> Result<(String, Vec<Value>), GwsError> {
+    let (token, report) = if let Some(account) = account {
+        verified_read(client, transport, account, None, false).await?
+    } else {
+        let token = auth::get_token(&[
+            "https://www.googleapis.com/auth/calendar.readonly",
+            "https://www.googleapis.com/auth/tasks.readonly",
+        ])
+        .await
+        .map_err(|_| {
+            GwsError::Auth("Cannot authorize standup. Check Calendar and Tasks access.".into())
+        })?;
+        let report = scan(client, transport, &token, Some("@default"), None).await;
+        (token, report)
+    };
+    // Standup never exposes raw Task objects, including on partial reads.
+    let tasks: Vec<_> = report["lists"]
+        .as_array()
+        .expect("scan always returns lists")
+        .iter()
+        .filter_map(|list| list["tasks"].as_array())
+        .flatten()
+        .map(|task| {
+            json!({
+                "title": task["title"].as_str().unwrap_or_default(),
+                "due": task["due"].as_str().unwrap_or_default(),
+            })
+        })
+        .collect();
+    if report["status"] != "complete" {
+        let summary =
+            json!({"status":report["status"],"reason":"Incomplete Tasks read","tasks":tasks});
+        return Err(GwsError::Other(IncompleteRead(summary).into()));
+    }
+    Ok((token, tasks))
+}
+
+async fn scan(
+    client: &Client,
+    transport: &impl Transport,
+    token: &str,
+    list: Option<&str>,
+    quota_project: Option<&str>,
+) -> Value {
     let mut session = Session {
         client,
         transport,
-        token: &token,
-        quota_project: quota_project.as_deref(),
+        token,
+        quota_project,
         stop_reason: None,
         batch_error: None,
     };
@@ -297,7 +434,7 @@ async fn read(
     if let Some(reason) = session.batch_error {
         report["batchError"] = json!(reason);
     }
-    Ok(report)
+    report
 }
 
 struct Session<'a, T> {
@@ -465,6 +602,17 @@ mod tests {
     const ACCOUNT: &str = "reader@example.invalid";
     const TOKEN: &str = "GOOGLE_WORKSPACE_CLI_TOKEN";
 
+    async fn read(
+        client: &Client,
+        transport: &impl Transport,
+        account: &str,
+        list: Option<&str>,
+    ) -> Result<Value, GwsError> {
+        verified_read(client, transport, account, list, false)
+            .await
+            .map(|(_, report)| report)
+    }
+
     fn identity() -> Response {
         Ok(json!({"email":"READER@example.invalid","email_verified":true}))
     }
@@ -473,14 +621,23 @@ mod tests {
         responses: Mutex<VecDeque<Response>>,
         urls: Mutex<Vec<String>>,
         extra_part: bool,
+        expect_quota: bool,
     }
 
     impl Mock {
+        fn default_standup(responses: Vec<Response>) -> Self {
+            Self {
+                expect_quota: false,
+                ..Self::new(responses)
+            }
+        }
+
         fn new(responses: Vec<Response>) -> Self {
             Self {
                 responses: Mutex::new(responses.into()),
                 urls: Mutex::default(),
                 extra_part: false,
+                expect_quota: true,
             }
         }
     }
@@ -512,7 +669,7 @@ mod tests {
 
         async fn send(&self, request: RequestBuilder, retry: bool) -> Response {
             let req = request.build().unwrap();
-            if req.url().as_str().starts_with(TASKS) {
+            if self.expect_quota && req.url().as_str().starts_with(TASKS) {
                 assert_eq!(req.headers()["x-goog-user-project"], "synthetic-project");
             } else {
                 assert!(!req.headers().contains_key("x-goog-user-project"));
@@ -557,13 +714,165 @@ mod tests {
                 Err(GwsError::Validation(_))
             ));
         }
-        let dry = parse(&["gws", "+open", "--account", ACCOUNT, "--dry-run"]);
+        let dry = parse(&[
+            "gws",
+            "+open",
+            "--account",
+            ACCOUNT,
+            "--dry-run",
+            "--non-interactive",
+            "--request-timeout-secs",
+            "12",
+        ]);
+        let open = dry.subcommand_matches("+open").unwrap();
+        assert!(open.get_flag("non-interactive"));
+        assert_eq!(
+            request_timeout(open),
+            Some(std::time::Duration::from_secs(12))
+        );
+        assert!(cli
+            .clone()
+            .try_get_matches_from([
+                "gws",
+                "+open",
+                "--account",
+                ACCOUNT,
+                "--non-interactive=false"
+            ])
+            .is_err());
         assert!(TasksHelper.handle(&doc, &dry, &config).await.unwrap());
         let sanitize = SanitizeConfig {
             template: Some("template".into()),
             ..Default::default()
         };
         assert!(TasksHelper.handle(&doc, &dry, &sanitize).await.is_err());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn standup_preserves_scope_and_never_counts_incomplete_reads() {
+        let _quota = EnvVarGuard::set("GOOGLE_WORKSPACE_PROJECT_ID", "synthetic-project");
+        let _token = EnvVarGuard::set(TOKEN, "synthetic");
+        let client = Client::new();
+        let first = Ok(json!({"kind":"tasks#tasks","nextPageToken":"more"}));
+        let task = Ok(
+            json!({"kind":"tasks#tasks","items":[{"id":"t","status":"needsAction","title":"Assigned","assignmentInfo":{}}]}),
+        );
+        let mock = Mock::default_standup(vec![first.clone(), task.clone()]);
+        let (token, report) = standup_read(&client, &mock, None).await.unwrap();
+        assert_eq!(token, "synthetic");
+        assert_eq!(report[0]["title"], "Assigned");
+        let urls = mock.urls.lock().unwrap().clone();
+        assert_eq!(urls.len(), 2);
+        assert!(urls
+            .iter()
+            .all(|url| url.contains("default/tasks?") && url.contains("showAssigned=true")));
+        assert!(urls[1].contains("pageToken=more"));
+
+        let mock = Mock::new(vec![
+            identity(),
+            Ok(
+                json!({"kind":"tasks#taskLists","items":[{"id":"a","title":"A"}],"nextPageToken":"next"}),
+            ),
+            Ok(json!({"kind":"tasks#taskLists","items":[{"id":"b","title":"B"}]})),
+            first.clone(),
+            Ok(json!({"kind":"tasks#tasks"})),
+            task,
+        ]);
+        let (token, report) = standup_read(&client, &mock, Some(ACCOUNT)).await.unwrap();
+        assert_eq!(token, "synthetic");
+        assert_eq!(report[0]["title"], "Assigned");
+        assert_eq!(report.len(), 1);
+        assert!(mock.responses.lock().unwrap().is_empty());
+        let mock = Mock::default_standup(vec![
+            Ok(
+                json!({"kind":"tasks#tasks","items":[{"id":"private","title":"Known","notes":"private","status":"needsAction"}],"nextPageToken":"next"}),
+            ),
+            Err(REJECTED),
+        ]);
+        let error = standup_read(&client, &mock, None).await.unwrap_err();
+        let (summary, _) = incomplete_report(&error).unwrap();
+        assert_eq!(summary["status"], "partial");
+        assert_eq!(summary["tasks"], json!([{"title":"Known","due":""}]));
+        assert!(!summary.to_string().contains("private"));
+        let mock = Mock::default_standup(vec![Ok(json!({"kind":"tasks#tasks"}))]);
+        assert!(standup_read(&client, &mock, None)
+            .await
+            .unwrap()
+            .1
+            .is_empty());
+        for responses in [
+            vec![Err(REJECTED)],
+            vec![Ok(json!({}))],
+            vec![first, Err("request failed")],
+        ] {
+            let mock = Mock::default_standup(responses);
+            let err = standup_read(&client, &mock, None).await.unwrap_err();
+            let (report, code) = incomplete_report(&err).unwrap();
+            assert_eq!(code, 1);
+            assert_eq!(report["status"], "blocked");
+            assert!(report.get("taskCount").is_none());
+        }
+        let mock = Mock::new(vec![identity()]);
+        assert!(standup_read(&client, &mock, Some("other@example.invalid"))
+            .await
+            .is_err());
+        assert_eq!(*mock.urls.lock().unwrap(), [USERINFO]);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn silent_read_reports_safe_actionable_failures() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let _guards = [
+            EnvVarGuard::set("GOOGLE_WORKSPACE_CLI_CONFIG_DIR", &dir),
+            EnvVarGuard::remove("GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE"),
+            EnvVarGuard::remove(TOKEN),
+        ];
+        let client = Client::new();
+        let path = dir.join("credentials.enc");
+        let check = |responses: Vec<Response>, expected: &'static str| {
+            let client = &client;
+            let dir = &dir;
+            async move {
+                let err = verified_read(client, &Mock::new(responses), ACCOUNT, None, true)
+                    .await
+                    .unwrap_err();
+                let message = err.to_string();
+                assert!(message.contains(expected), "{message}");
+                assert!(!message.contains("private"));
+                assert!(!message.contains(dir.to_str().unwrap()));
+            }
+        };
+        fs::write(&path, b"short").unwrap();
+        check(vec![], "Cannot decrypt").await;
+        fs::write(&path, [1; 32]).unwrap();
+        check(vec![], "key unavailable").await;
+        credential_store::write_test_credentials(&path, b"private invalid JSON");
+        check(vec![], "Invalid credentials").await;
+        credential_store::write_test_credentials(
+            &path,
+            br#"{"type":"authorized_user","client_id":"private","client_secret":"private","refresh_token":"private"}"#,
+        );
+        check(vec![Err("private")], "Token refresh failed").await;
+        check(vec![Err("request timed out")], "Token refresh unavailable").await;
+        check(
+            vec![Ok(json!({"error":"private"}))],
+            "Invalid token refresh",
+        )
+        .await;
+        let _token = EnvVarGuard::set(TOKEN, "synthetic");
+        check(vec![Err(REJECTED)], "UserInfo rejected").await;
+        check(vec![Err("service unavailable")], "UserInfo unavailable").await;
+        check(vec![Ok(json!({}))], "Verified email missing").await;
+        check(
+            vec![Ok(
+                json!({"email_verified":true,"email":"private@example.invalid"}),
+            )],
+            "does not match",
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -837,7 +1146,8 @@ mod tests {
         assert_eq!(check_status(403), Err("access denied"));
         assert_eq!(check_status(404), Err("list not found"));
         assert_eq!(check_status(429), Err("rate limited"));
-        for status in [204, 302, 500] {
+        assert_eq!(check_status(500), Err("service unavailable"));
+        for status in [204, 302] {
             assert_eq!(check_status(status), Err("unexpected HTTP status"));
         }
     }

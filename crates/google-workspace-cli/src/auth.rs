@@ -63,11 +63,12 @@ fn refresh_request(
 /// Obtain one user token without opening token storage or maintaining saved keys.
 pub(crate) async fn read_only_token<F, Fut>(
     client: &reqwest::Client,
+    non_interactive: bool,
     send: F,
 ) -> Result<String, crate::error::GwsError>
 where
     F: FnOnce(reqwest::RequestBuilder) -> Fut,
-    Fut: std::future::Future<Output = Option<serde_json::Value>>,
+    Fut: std::future::Future<Output = Result<serde_json::Value, &'static str>>,
 {
     use crate::error::GwsError;
     if let Ok(token) = std::env::var("GOOGLE_WORKSPACE_CLI_TOKEN") {
@@ -83,22 +84,30 @@ where
             file.as_deref(),
             &dir.join("credentials.enc"),
             &dir.join("credentials.json"),
-            LoadMode::ReadOnly,
+            LoadMode::ReadOnly { non_interactive },
         ),
     )
     .await
-    .map_err(|_| {
-        GwsError::Auth(
-            "Tasks read blocked. Cannot load user credentials or access their encryption key."
-                .into(),
-        )
+    .map_err(|err| {
+        let message = if let Some(reason) = err.downcast_ref::<credential_store::PreviewError>() {
+            reason.to_string()
+        } else if err.is::<serde_json::Error>()
+            || err
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::InvalidData)
+        {
+            "Invalid credentials. Check the user credential file format.".into()
+        } else {
+            "Cannot read credentials. Check the selected profile and file permissions.".into()
+        };
+        GwsError::Auth(format!("Tasks read blocked. {message}"))
     })?;
     let Credential::AuthorizedUser(secret) = creds else {
         return Err(GwsError::Auth(
             "Tasks read blocked. Use user credentials instead of a service account.".into(),
         ));
     };
-    crate::helpers::tasks::timed(
+    let response = crate::helpers::tasks::timed(
         "refresh",
         send(refresh_request(
             client,
@@ -108,14 +117,21 @@ where
         )),
     )
     .await
-    .and_then(|value| serde_json::from_value::<TokenResponse>(value).ok())
-    .filter(|response| {
-        response.expires_in > 0
-            && response.token_type.eq_ignore_ascii_case("bearer")
-            && !response.access_token.trim().is_empty()
-    })
-    .map(|response| response.access_token)
-    .ok_or_else(|| GwsError::Auth("Tasks read blocked. Cannot refresh the access token.".into()))
+    .map_err(|reason| GwsError::Auth(match reason {
+        "request failed" | "request timed out" | "rate limited" | "service unavailable" =>
+            "Tasks read blocked. Token refresh unavailable. Check connectivity and retry.",
+        "malformed response" => "Tasks read blocked. Invalid token refresh response.",
+        _ => "Tasks read blocked. Token refresh failed. Check the selected sign-in and authorization.",
+    }.into()))?;
+    serde_json::from_value::<TokenResponse>(response)
+        .ok()
+        .filter(|response| {
+            response.expires_in > 0
+                && response.token_type.eq_ignore_ascii_case("bearer")
+                && !response.access_token.trim().is_empty()
+        })
+        .map(|response| response.access_token)
+        .ok_or_else(|| GwsError::Auth("Tasks read blocked. Invalid token refresh response.".into()))
 }
 
 /// Refresh an access token using reqwest (supports HTTP proxy via environment variables).
@@ -407,7 +423,7 @@ async fn load_credentials_inner(
 
 enum LoadMode {
     Normal,
-    ReadOnly,
+    ReadOnly { non_interactive: bool },
 }
 
 async fn load_credentials(
@@ -440,12 +456,9 @@ async fn load_credentials(
     };
     match enc_path.symlink_metadata() {
         Ok(_) => {
-            if matches!(mode, LoadMode::ReadOnly) {
-                let content = credential_store::preview_credentials(enc_path)
-                    .map_err(|_| encrypted_error())?;
-                return parse_credential_file(enc_path, &content)
-                    .await
-                    .map_err(|_| encrypted_error());
+            if let LoadMode::ReadOnly { non_interactive } = mode {
+                let content = credential_store::preview_for_tasks(enc_path, non_interactive)?;
+                return parse_credential_file(enc_path, &content).await;
             }
             let loaded = credential_store::load_encrypted_from_path(enc_path)
                 .map_err(|_| encrypted_error())?;

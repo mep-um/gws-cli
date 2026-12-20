@@ -32,12 +32,6 @@ Token refresh can update a shared cache before a later Tasks request fails.
 Other commands using that profile can see changed state even when the person
 received no usable result.
 
-## Standup summaries can omit work or report a misleading zero
-
-The existing `workflow +standup-report` reads one page of the default list.
-Work on other lists or later pages and assigned tasks can be missing. The
-summary can also show zero when the request fails or the response is malformed.
-
 ## Keychain prompts can interrupt reads after an upgrade
 
 During a [signed upgrade check](experiments/tasks.md#keychain-access-across-a-signed-upgrade)

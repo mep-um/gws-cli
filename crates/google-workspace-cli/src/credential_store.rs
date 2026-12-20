@@ -340,12 +340,17 @@ fn resolve_key(
     }
 }
 
-fn key_source() -> (KeyringBackend, OsKeyring) {
+fn selected_backend() -> KeyringBackend {
     #[cfg(not(test))]
     let backend = KeyringBackend::from_env();
     #[cfg(test)]
     let backend = KeyringBackend::File;
 
+    backend
+}
+
+fn key_source() -> (KeyringBackend, OsKeyring) {
+    let backend = selected_backend();
     eprintln!("Using keyring backend: {}", backend.as_str());
     if backend == KeyringBackend::File {
         return (backend, OsKeyring(None));
@@ -511,8 +516,7 @@ fn decrypt_credentials(
         if let Some(key) = cache.get() {
             return Ok(*key);
         }
-        let (key, source) =
-            lookup().ok_or_else(|| anyhow::anyhow!("Encryption key unavailable"))?;
+        let (key, source) = lookup().ok_or(PreviewError::KeyUnavailable)?;
         from_keyring = source == KeyringBackend::Keyring;
         Ok(key)
     })?;
@@ -531,6 +535,73 @@ pub fn load_encrypted() -> anyhow::Result<String> {
 
 pub(crate) fn preview_credentials(path: &std::path::Path) -> anyhow::Result<String> {
     Ok(load_with_cache(path, &OnceLock::new())?.content)
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum PreviewError {
+    #[error(
+        "Encryption key unavailable. Check access to the original key or retry interactively."
+    )]
+    KeyUnavailable,
+    #[cfg(not(target_os = "linux"))]
+    #[error(
+        "Cannot guarantee a prompt-free keyring read. Use an explicit token or credential file."
+    )]
+    Interaction,
+    #[error("Cannot decrypt saved credentials. Check the encrypted data and original key.")]
+    Invalid,
+}
+
+/// Keep the process-local Keychain setting scoped to the synchronous preview.
+/// The CLI does not run other authentication operations concurrently.
+pub(crate) fn preview_for_tasks(
+    path: &std::path::Path,
+    non_interactive: bool,
+) -> anyhow::Result<String> {
+    preview_with_backend(path, non_interactive, selected_backend())
+}
+
+fn preview_with_backend(
+    path: &std::path::Path,
+    non_interactive: bool,
+    backend: KeyringBackend,
+) -> anyhow::Result<String> {
+    let data = std::fs::read(path)?;
+    let suppress = non_interactive && backend == KeyringBackend::Keyring;
+    #[cfg(target_os = "macos")]
+    let _guard = {
+        use security_framework::os::macos::keychain::SecKeychain;
+        if suppress
+            && SecKeychain::user_interaction_allowed().map_err(|_| PreviewError::Interaction)?
+        {
+            Some(SecKeychain::disable_user_interaction().map_err(|_| PreviewError::Interaction)?)
+        } else {
+            None
+        }
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    if suppress {
+        return Err(PreviewError::Interaction.into());
+    }
+    decrypt_credentials(&data, &OnceLock::new(), || {
+        // The Linux build uses a mock keyring and permits an existing file
+        // key. Bypass the provider entirely during unattended reads.
+        #[cfg(target_os = "linux")]
+        if suppress {
+            return read_key_file(&path.with_file_name(".encryption_key"))
+                .map(|key| (key, KeyringBackend::File));
+        }
+        let (backend, provider) = key_source();
+        existing_key(backend, &provider, &path.with_file_name(".encryption_key"))
+    })
+    .map(|loaded| loaded.content)
+    .map_err(|error| {
+        if error.is::<PreviewError>() {
+            error
+        } else {
+            PreviewError::Invalid.into()
+        }
+    })
 }
 
 /// Create a self-contained encrypted fixture without using the process-wide key cache.
@@ -641,6 +712,25 @@ mod tests {
         let path = dir.join(".encryption_key");
         std::fs::write(&path, STANDARD.encode(key)).unwrap();
         (key, path)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unattended_linux_default_reads_only_an_existing_file_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let path = root.join("credentials.enc");
+        write_test_credentials(&path, b"fixture");
+        let key = root.join(".encryption_key");
+        let before = std::fs::read(&key).unwrap();
+        assert_eq!(
+            preview_with_backend(&path, true, KeyringBackend::Keyring).unwrap(),
+            "fixture"
+        );
+        assert_eq!(std::fs::read(&key).unwrap(), before);
+        std::fs::remove_file(&key).unwrap();
+        assert!(preview_with_backend(&path, true, KeyringBackend::Keyring).is_err());
+        assert!(!key.exists());
     }
 
     #[test]

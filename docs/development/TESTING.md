@@ -167,6 +167,17 @@ were unchanged. The incomplete report and its exit code were checked in
 Rust tests with synthetic data. The CLI checks did not exercise a live
 or partially successful scan.
 
+### Offline startup and dry runs
+
+Seed a disposable profile with valid cached Tasks Discovery JSON and
+confirm that `tasks +open --account reader@example.invalid --dry-run`
+succeeds offline. Truncate the cache entry and repeat with
+`--request-timeout-secs 1` and a loopback-only HTTPS proxy that accepts
+CONNECT and then stalls. Observe an actual CONNECT, a Discovery error
+near the requested deadline and an unchanged truncated entry after the
+failed fetch. With an empty profile, `workflow +standup-report --dry-run`
+must succeed offline both with and without `--account reader@example.invalid`.
+
 ## Native and live evidence
 
 With separate approval for native access, have the intended executable read

@@ -44,10 +44,15 @@ impl Helper for WorkflowHelper {
         &'a self,
         _doc: &'a crate::discovery::RestDescription,
         matches: &'a ArgMatches,
-        _sanitize_config: &'a crate::helpers::modelarmor::SanitizeConfig,
+        sanitize_config: &'a crate::helpers::modelarmor::SanitizeConfig,
     ) -> Pin<Box<dyn Future<Output = Result<bool, GwsError>> + Send + 'a>> {
         Box::pin(async move {
             if let Some(m) = matches.subcommand_matches("+standup-report") {
+                if sanitize_config.template.is_some() {
+                    return Err(GwsError::Validation(
+                        "workflow +standup-report does not support Model Armor.".into(),
+                    ));
+                }
                 handle_standup_report(m).await?;
                 return Ok(true);
             }
@@ -83,6 +88,8 @@ impl Helper for WorkflowHelper {
 fn build_standup_report_cmd() -> Command {
     Command::new("+standup-report")
         .about("[Helper] Today's meetings + open tasks as a standup summary")
+        .arg(Arg::new("account").long("account").value_name("EMAIL")
+            .help("Verify the expected user and scan every task list (default: current account, default list only)"))
         .arg(
             Arg::new("format")
                 .long("format")
@@ -267,17 +274,64 @@ fn format_and_print(value: &Value, matches: &ArgMatches) {
     println!("{}", crate::formatter::format_value(value, &fmt));
 }
 
+fn calendar_failure() -> GwsError {
+    GwsError::Api {
+        code: 502,
+        message: "Standup incomplete. Check Calendar read access and retry.".into(),
+        reason: "calendarReadFailed".into(),
+        enable_url: None,
+    }
+}
+
+fn standup_events(
+    response: Result<Value, GwsError>,
+    verified: bool,
+) -> Result<Vec<Value>, GwsError> {
+    match response {
+        Ok(mut body) if body["items"].is_array() && body.get("error").is_none() => {
+            Ok(std::mem::take(body["items"].as_array_mut().unwrap()))
+        }
+        _ if !verified => {
+            eprintln!("Warning: Failed to fetch calendar events. Check Calendar read access.");
+            Ok(Vec::new())
+        }
+        _ => Err(calendar_failure()),
+    }
+}
+
 async fn handle_standup_report(matches: &ArgMatches) -> Result<(), GwsError> {
-    let cal_scope = "https://www.googleapis.com/auth/calendar.readonly";
-    let tasks_scope = "https://www.googleapis.com/auth/tasks.readonly";
-    let token = auth::get_token(&[cal_scope, tasks_scope])
-        .await
-        .map_err(|e| GwsError::Auth(format!("Auth failed: {e}")))?;
-
-    let client = crate::client::build_client()?;
-
-    // Resolve account timezone for day boundaries
-    let tz = crate::timezone::resolve_account_timezone(&client, &token, None).await?;
+    let account = matches.get_one::<String>("account").map(String::as_str);
+    if account.is_some_and(|email| !super::tasks::valid_account(email)) {
+        return Err(GwsError::Validation(
+            "Provide a valid --account email.".into(),
+        ));
+    }
+    if matches.get_flag("dry-run") {
+        let plan = json!({
+            "dry_run": true,
+            "verifyUserInfo": account.is_some(),
+            "tasks": {
+                "scope": if account.is_some() { "all lists" } else { "@default" },
+                "allPages": true,
+                "showAssigned": true,
+                "showCompleted": false
+            },
+            "calendar": {"calendarId":"primary", "day":"today", "maxResults":25}
+        });
+        println!("{plan}");
+        return Ok(());
+    }
+    let client = super::tasks::tasks_client(None)?;
+    let (token, open_tasks) = super::tasks::standup_tasks(&client, account).await?;
+    // A cached timezone may belong to a different account. A verified
+    // report also needs Calendar authorization on this exact token.
+    let tz = if account.is_some() {
+        crate::timezone::fetch_account_timezone(&client, &token)
+            .await
+            .map_err(|_| calendar_failure())?
+    } else {
+        crate::timezone::resolve_account_timezone(&client, &token, None).await?
+    };
     let now_in_tz = chrono::Utc::now().with_timezone(&tz);
     let today_start_tz = crate::timezone::start_of_today(tz)?;
     let today_end_tz = today_start_tz + chrono::Duration::days(1);
@@ -297,19 +351,8 @@ async fn handle_standup_report(matches: &ArgMatches) -> Result<(), GwsError> {
             ("maxResults", "25"),
         ],
     )
-    .await
-    .inspect_err(|e| {
-        eprintln!(
-            "Warning: Failed to fetch calendar events: {}",
-            sanitize_for_terminal(&e.to_string())
-        );
-    })
-    .unwrap_or(json!({}));
-    let events = events_json
-        .get("items")
-        .and_then(|i| i.as_array())
-        .cloned()
-        .unwrap_or_default();
+    .await;
+    let events = standup_events(events_json, account.is_some())?;
 
     let meetings: Vec<Value> = events
         .iter()
@@ -318,37 +361,6 @@ async fn handle_standup_report(matches: &ArgMatches) -> Result<(), GwsError> {
                 "summary": e.get("summary").and_then(|v| v.as_str()).unwrap_or("(No title)"),
                 "start": e.get("start").and_then(|s| s.get("dateTime").or(s.get("date"))).and_then(|v| v.as_str()).unwrap_or(""),
                 "end": e.get("end").and_then(|s| s.get("dateTime").or(s.get("date"))).and_then(|v| v.as_str()).unwrap_or(""),
-            })
-        })
-        .collect();
-
-    // Fetch open tasks
-    let tasks_json = get_json(
-        &client,
-        "https://tasks.googleapis.com/tasks/v1/lists/@default/tasks",
-        &token,
-        &[("showCompleted", "false"), ("maxResults", "20")],
-    )
-    .await
-    .inspect_err(|e| {
-        eprintln!(
-            "Warning: Failed to fetch tasks: {}",
-            sanitize_for_terminal(&e.to_string())
-        );
-    })
-    .unwrap_or(json!({}));
-    let tasks = tasks_json
-        .get("items")
-        .and_then(|i| i.as_array())
-        .cloned()
-        .unwrap_or_default();
-
-    let open_tasks: Vec<Value> = tasks
-        .iter()
-        .map(|t| {
-            json!({
-                "title": t.get("title").and_then(|v| v.as_str()).unwrap_or(""),
-                "due": t.get("due").and_then(|v| v.as_str()).unwrap_or(""),
             })
         })
         .collect();
@@ -724,10 +736,94 @@ mod tests {
 
     // (test_epoch_to_rfc3339 removed — function replaced by timezone resolution)
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn standup_dry_run_validates_before_auth_and_rejects_sanitization() {
+        use crate::auth::tests::EnvVarGuard;
+        use crate::helpers::modelarmor::SanitizeConfig;
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().canonicalize().unwrap().join("missing");
+        let _token = EnvVarGuard::remove("GOOGLE_WORKSPACE_CLI_TOKEN");
+        let _creds = EnvVarGuard::set("GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE", missing);
+        let doc = crate::discovery::RestDescription {
+            name: "workflow".into(),
+            ..Default::default()
+        };
+        let cli = crate::commands::build_cli(&doc);
+        let config = SanitizeConfig::default();
+        let sanitize = SanitizeConfig {
+            template: Some("template".into()),
+            ..Default::default()
+        };
+        for args in [
+            vec!["gws", "+standup-report", "--dry-run"],
+            vec![
+                "gws",
+                "--dry-run",
+                "+standup-report",
+                "--account",
+                "reader@example.invalid",
+            ],
+        ] {
+            let matches = cli.clone().try_get_matches_from(args.clone()).unwrap();
+            assert!(WorkflowHelper
+                .handle(&doc, &matches, &config)
+                .await
+                .unwrap());
+            let live_args = args.into_iter().filter(|a| *a != "--dry-run");
+            let live = cli.clone().try_get_matches_from(live_args).unwrap();
+            for parsed in [&matches, &live] {
+                assert!(matches!(
+                    WorkflowHelper.handle(&doc, parsed, &sanitize).await,
+                    Err(GwsError::Validation(_))
+                ));
+            }
+        }
+        let invalid = cli
+            .try_get_matches_from([
+                "gws",
+                "+standup-report",
+                "--dry-run",
+                "--account",
+                "invalid",
+            ])
+            .unwrap();
+        assert!(matches!(
+            WorkflowHelper.handle(&doc, &invalid, &config).await,
+            Err(GwsError::Validation(_))
+        ));
+    }
+
+    #[test]
+    fn verified_standup_requires_calendar_access() {
+        for result in [
+            Err(GwsError::Auth("private".into())),
+            Ok(json!({"error":"private"})),
+            Ok(json!({"items":null})),
+        ] {
+            let error = standup_events(result, true).unwrap_err();
+            assert_eq!(error.exit_code(), 1);
+            assert!(!error.to_string().contains("private"));
+        }
+        assert!(standup_events(Ok(json!({"items":[]})), true)
+            .unwrap()
+            .is_empty());
+        assert!(standup_events(Err(GwsError::Auth("private".into())), false)
+            .unwrap()
+            .is_empty());
+    }
+
     #[test]
     fn test_build_standup_report_cmd() {
         let cmd = build_standup_report_cmd();
         assert_eq!(cmd.get_name(), "+standup-report");
+        let args = cmd
+            .try_get_matches_from(["+standup-report", "--account", "reader@example.invalid"])
+            .unwrap();
+        assert_eq!(
+            args.get_one::<String>("account").unwrap(),
+            "reader@example.invalid"
+        );
     }
 
     #[test]
