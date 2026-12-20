@@ -12,6 +12,12 @@ job runs the tests with instrumentation and uploads `lcov.info` as the
 `fork-coverage` artifact. It uses no Codecov token and sets no coverage
 threshold.
 
+Workspace checks use stable Rust. Only coverage uses Rust 1.99.0 because
+`cargo-llvm-cov` 0.8.4 ran the tests but could not find their binaries
+after [Cargo's layout change](https://doc.rust-lang.org/cargo/reference/build-cache.html)
+in 1.100. Remove the pin when coverage on stable produces a populated LCOV
+report for both crates.
+
 The runner downloads the toolchain and locked dependencies first. The
 [CI launcher](../../scripts/fork-ci.sh) then runs Cargo with a disposable
 home and offline dependencies. Leave the keyring backend variable unset.

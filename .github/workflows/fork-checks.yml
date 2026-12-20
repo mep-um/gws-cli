@@ -68,13 +68,15 @@ jobs:
         include:
           - { os: ubuntu-latest, check: workspace }
           - { os: macos-latest, check: workspace }
-          - { os: ubuntu-latest, check: coverage }
+          # cargo-llvm-cov 0.8.4 cannot find Cargo 1.100's relocated test binaries.
+          - { os: ubuntu-latest, check: coverage, toolchain: '1.99.0' }
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7 # stable
         with:
+          toolchain: ${{ matrix.toolchain || 'stable' }}
           components: ${{ matrix.check == 'coverage' && 'llvm-tools-preview' || 'rustfmt, clippy' }}
       - uses: taiki-e/install-action@a37010ded18ff788be4440302bd6830b1ae50d8b # cargo-llvm-cov
         if: matrix.check == 'coverage'
@@ -95,6 +97,8 @@ jobs:
         run: bash scripts/fork-ci.sh cargo test --workspace --locked --offline
       - name: Generate LCOV
         if: matrix.check == 'coverage'
+        env:
+          RUSTUP_TOOLCHAIN: ${{ matrix.toolchain }}
         run: bash scripts/fork-ci.sh cargo llvm-cov --workspace --all-features --locked --offline --lcov --output-path lcov.info
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: matrix.check == 'coverage'
