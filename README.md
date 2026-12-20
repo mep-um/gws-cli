@@ -266,6 +266,45 @@ Installing this extension gives your Gemini CLI agent direct access to all `gws`
 
 ## Advanced Usage
 
+### Optional Workspace write safeguards
+
+To enable the policy for one configuration directory, create a regular file
+named `safety-policy` there containing only `standard` with an optional final
+newline. Use `GOOGLE_WORKSPACE_CLI_CONFIG_DIR` if set. Otherwise use
+`~/.config/gws` or the existing legacy configuration directory. A missing
+file leaves the usual behavior in place. An invalid or unreadable marker
+stops writes through the request executor and Calendar batch workflow.
+
+| Service | Blocked | Requires terminal approval |
+| --- | --- | --- |
+| Gmail | Permanent message, thread and draft deletion, including batch deletion | Sending mail or drafts, including send, reply and forward helpers |
+| Calendar | ACL writes, clearing or deleting a calendar | Guest changes, automatic declines, notifications and event changes with uncertain notification behavior |
+| Drive | Deleting files, revisions or shared drives and emptying trash | Public grants, ownership transfers, ambiguous permission changes, revision updates and replacement uploads |
+| People | — | Bulk contact deletion, including deleting contacts with a group |
+| Sheets, Slides and Docs | — | Deleting tabs, replacing text, appends without explicit `INSERT_ROWS` (including `+append`), clearing or overwriting multiple cells and other potentially destructive batches |
+
+The CLI checks every item before dispatching a batch. Only recognized
+additive edits such as inserting text or adding a sheet avoid approval.
+Creating a draft, moving a file to trash, updating a single cell and deleting
+a Tasks list remain available without an extra prompt. For Calendar, a new
+event without guests or automatic declines can omit notification flags. Use `"sendUpdates":"none"`
+on ordinary guest-free patches and deletions. Full event replacements require
+approval because they can remove existing guests.
+
+Review the command and target before typing the fresh code printed on the
+terminal. Approval applies to that invocation only. Redirecting stdin or
+stderr prevents approval, as does `--non-interactive` on `+calendar-apply`.
+The prompt omits message contents and cannot verify recipients inside raw mail.
+Use `--dry-run` to preview the protected operations without sending the write.
+Discovery and authentication may still run. Some unrelated helpers, including
+`gmail +watch`, `workflow +email-to-task` and `workflow +file-announce`, can
+still make changes with `--dry-run`.
+
+This is a safeguard against mistakes in this CLI. It relies on trusted
+Discovery documents, configuration and terminal access. Other profiles,
+clients, scripts and indirect actions through other services are outside its
+scope. Keep account permissions appropriately limited.
+
 ### Multipart Uploads
 
 ```bash

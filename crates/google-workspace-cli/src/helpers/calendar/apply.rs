@@ -235,6 +235,12 @@ pub(crate) async fn handle(args: &ArgMatches, sanitize: &SanitizeConfig) -> Resu
         );
         return Ok(());
     }
+    crate::safety::calendar_batch(
+        calendar,
+        ops.len(),
+        ops.iter().filter(|op| op.send_updates != "none").count(),
+        args.get_flag("non-interactive"),
+    )?;
     let client = read_client(request_timeout(args))?;
     let token = verified_token(&client, &Google, account, args.get_flag("non-interactive")).await?;
     let quota = auth::get_quota_project();
