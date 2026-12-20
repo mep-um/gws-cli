@@ -2,15 +2,34 @@
 
 ## Maintaining this fork
 
-Start with the [development guide](docs/development/README.md). The
-maintained branch is `fork`, based on upstream `v0.22.5` (`705fb0ec`).
+The maintained branch is `fork`, based on upstream `v0.22.5` (`705fb0ec`).
 Keep `main` aligned with upstream. The upstream guidance below still applies.
+
+### Before starting work
+
+1. Read [CONTRIBUTING.md](docs/CONTRIBUTING.md) and the
+   [README](README.md) for contribution requirements and documented CLI behavior.
+2. Read the [development guide](docs/development/README.md) and
+   [open problems](docs/development/TODO.md). Check the relevant
+   [architecture](docs/development/ARCHITECTURE.md) and
+   [accepted decisions](docs/development/decisions/README.md) against the
+   implementation, callers and tests. Proposals remain open until accepted.
+3. Follow the [code of conduct](docs/CODE_OF_CONDUCT.md). For security
+   reports, follow [SECURITY.md](SECURITY.md).
+
+### Branches and review
 
 - Target [the fork](https://github.com/mep-um/gws-cli) (`origin`) for changes
   unless explicitly asked to contribute [upstream](https://github.com/googleworkspace/cli).
+- Start changes on a topic branch from `fork` and submit them for GitHub
+  pull request review before merging into `fork`. This includes maintainer
+  changes. For upstream submissions, follow the
+  [upstream contribution process](docs/development/UPSTREAM.md) and confirm
+  Google Contributor License Agreement coverage before submitting.
 - Check related upstream issues and fixes before designing a change. Evaluate
   upgrades on a separate branch and compare behavior against the current
-  base. See [upstream maintenance](docs/development/UPSTREAM.md).
+  base. Before pushing, check the [workflow triggers](docs/development/UPSTREAM.md).
+  Older branches may lack the guard against automatic skill generation.
 - Build in the checkout. Preserve the installed CLI and existing sign-ins.
   Installation, signing, native credential store access and live account
   access each require explicit approval.
@@ -56,6 +75,10 @@ establish that the read works.
 
 ## Build & Test
 
+Cover success and rejection paths for new validation. Canonicalize temporary
+directory paths before use so tests handle symlinked paths on macOS. Mark
+tests that change the working directory with `#[serial_test::serial]`.
+
 > [!IMPORTANT]
 > **Test Coverage**: The `codecov/patch` check requires that new or modified lines are covered by tests. When adding code, extract testable helper functions rather than embedding logic in `main`/`run` where it's hard to unit-test. Run `cargo test` locally and verify new branches are exercised.
 
@@ -64,6 +87,19 @@ cargo build          # Build in dev mode
 cargo clippy -- -D warnings  # Lint check
 cargo test           # Run tests
 ```
+
+## Before submitting a pull request
+
+- Follow the [PR template](.github/PULL_REQUEST_TEMPLATE.md). Summarize the
+  change, reference the relevant issue and include sanitized `--dry-run`
+  output for new features or commands. Even a dry run can authenticate.
+- Update the [README](README.md) for user-visible behavior changes. Check
+  the full PR diff for a [changeset](#changesets) and private information.
+- In the [isolated test environment](docs/development/TESTING.md), run
+  `cargo fmt --all -- --check`, `cargo test` and `cargo clippy -- -D warnings`.
+  Report results and any checks that could not run. Verify the
+  [fork checks](.github/workflows/fork-checks.yml) on the latest PR commit.
+  Inherited CI, coverage and policy workflows target `main`.
 
 ## Changesets
 

@@ -1285,9 +1285,10 @@ async fn handle_status() -> Result<(), GwsError> {
     };
     output["credential_source"] = json!(credential_source);
 
-    // Try to read and show masked info from encrypted credentials
+    // Use the same credential read for masked details and live status.
     // Skip real credential/network access in test builds
     if !cfg!(test) {
+        let mut creds_json_str = None;
         if has_encrypted {
             match credential_store::load_encrypted() {
                 Ok(contents) => {
@@ -1310,6 +1311,7 @@ async fn handle_status() -> Result<(), GwsError> {
                             .is_some());
                     }
                     output["encryption_valid"] = json!(true);
+                    creds_json_str = Some(contents);
                 }
                 Err(_) => {
                     output["encryption_valid"] = json!(false);
@@ -1335,25 +1337,15 @@ async fn handle_status() -> Result<(), GwsError> {
                         }
                         output["has_refresh_token"] = json!(creds.get("refresh_token").is_some());
                     }
+                    creds_json_str = Some(contents);
                 }
                 Err(_) => {
                     output["credentials_readable"] = json!(false);
                 }
             }
         }
-    } // end !cfg!(test)
 
-    // If we have credentials, try to get live info (user, scopes, APIs)
-    // Skip all network calls and subprocess spawning in test builds
-    if !cfg!(test) {
-        let creds_json_str = if has_encrypted {
-            credential_store::load_encrypted().ok()
-        } else if has_plain {
-            tokio::fs::read_to_string(&plain_path).await.ok()
-        } else {
-            None
-        };
-
+        // If we have credentials, try to get live info (user, scopes, APIs)
         if let Some(creds_str) = creds_json_str {
             if let Ok(creds) = serde_json::from_str::<serde_json::Value>(&creds_str) {
                 let client_id = creds.get("client_id").and_then(|v| v.as_str());
@@ -1453,22 +1445,31 @@ async fn handle_status() -> Result<(), GwsError> {
     Ok(())
 }
 
+fn remove_logout_files(paths: &[&Path]) -> Result<Vec<String>, GwsError> {
+    let mut removed = Vec::new();
+    for path in paths {
+        // Remove the directory entry itself, including a dangling symlink.
+        match std::fs::remove_file(path) {
+            Ok(()) => removed.push(path.display().to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(GwsError::Validation(format!(
+                    "Failed to remove {}: {e}",
+                    path.display()
+                )))
+            }
+        }
+    }
+    Ok(removed)
+}
+
 fn handle_logout() -> Result<(), GwsError> {
     let plain_path = plain_credentials_path();
     let enc_path = credential_store::encrypted_credentials_path();
     let token_cache = token_cache_path();
     let sa_token_cache = config_dir().join("sa_token_cache.json");
 
-    let mut removed = Vec::new();
-
-    for path in [&enc_path, &plain_path, &token_cache, &sa_token_cache] {
-        if path.exists() {
-            std::fs::remove_file(path).map_err(|e| {
-                GwsError::Validation(format!("Failed to remove {}: {e}", path.display()))
-            })?;
-            removed.push(path.display().to_string());
-        }
-    }
+    let removed = remove_logout_files(&[&enc_path, &plain_path, &token_cache, &sa_token_cache])?;
 
     // Invalidate cached account timezone (may belong to old account)
     crate::timezone::invalidate_cache();
@@ -1722,6 +1723,32 @@ async fn augment_with_dynamic_scopes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn logout_removes_symlinks_without_removing_targets() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let encrypted = dir.join("credentials.enc");
+        let plain = dir.join("credentials.json");
+        let target = dir.join("target");
+        let absent = dir.join("missing");
+        std::fs::write(&target, b"keep").unwrap();
+        symlink(&absent, &encrypted).unwrap();
+        symlink(&target, &plain).unwrap();
+
+        let removed = remove_logout_files(&[&encrypted, &plain, &absent]).unwrap();
+        assert_eq!(
+            removed,
+            [encrypted.display().to_string(), plain.display().to_string()]
+        );
+        assert!(!encrypted.is_symlink());
+        assert!(!plain.is_symlink());
+        assert_eq!(std::fs::read(target).unwrap(), b"keep");
+        assert!(remove_logout_files(&[&dir]).is_err());
+    }
 
     /// Helper to run resolve_scopes in tests (async).
     fn run_resolve_scopes(scope_mode: ScopeMode, project_id: Option<&str>) -> Vec<String> {

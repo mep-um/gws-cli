@@ -213,6 +213,12 @@ export GOOGLE_WORKSPACE_CLI_TOKEN=$(gcloud auth print-access-token)
 | 3        | Encrypted credentials  | `gws auth login`                        |
 | 4        | Plaintext credentials  | `~/.config/gws/credentials.json`        |
 
+If `credentials.enc` is missing, `gws` tries plaintext credentials and then
+Application Default Credentials (ADC). If `gws` cannot read or decrypt the file
+or parse its contents, authentication stops to avoid switching accounts.
+Check file permissions and access to the original encryption key. The saved
+credentials and token caches are left in place.
+
 Environment variables can also live in a `.env` file.
 
 ## AI Agent Skills

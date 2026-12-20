@@ -37,8 +37,9 @@ token provider or HTTP client with the other invocations, and may repeat token
 work. The reported timing does not show how much of the cost comes from
 Discovery, process startup, authentication, or the API.
 
-The implementation, output shape, selection interface, retry behavior and fallback policy are
-open decisions. The [experiment notes](../experiments/tasks.md) record the
-observations and questions that should inform those choices. The
+The implementation, output shape, selection interface and retry behavior are
+open decisions. The [shared loader decision](../decisions/README.md) applies
+before a Tasks read begins. The [experiment notes](../experiments/tasks.md)
+record the observations and questions that should inform those choices. The
 [testing guide](../TESTING.md) lists synthetic coverage to add before relying
 on a result.
