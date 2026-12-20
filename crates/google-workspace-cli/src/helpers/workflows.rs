@@ -109,7 +109,7 @@ impl Helper for WorkflowHelper {
 fn build_standup_report_cmd() -> Command {
     Command::new("+standup-report")
         .about("[Helper] Today's meetings + open tasks as a standup summary")
-        .arg(Arg::new("account").long("account").value_name("EMAIL")
+        .arg(crate::profile::account_arg(false)
             .help("Verify the expected user and scan every task list (default: current account, default list only)"))
         .arg(
             Arg::new("format")

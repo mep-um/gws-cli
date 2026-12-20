@@ -187,6 +187,10 @@ pub fn get_quota_project() -> Option<String> {
         }
     }
 
+    if crate::profile::active().is_some() {
+        return None;
+    }
+
     // 3. Fallback to Application Default Credentials (ADC)
     let path = std::env::var("GOOGLE_APPLICATION_CREDENTIALS")
         .ok()
@@ -248,6 +252,9 @@ impl ScopedTokenProvider {
 #[async_trait::async_trait]
 impl AccessTokenProvider for ScopedTokenProvider {
     async fn access_token(&self) -> anyhow::Result<String> {
+        if let Some(profile) = crate::profile::active() {
+            return Ok(crate::helpers::read::renew_profile_token(profile).await?);
+        }
         let scopes: Vec<&str> = self.scopes.iter().map(String::as_str).collect();
         get_token(&scopes).await
     }
@@ -298,6 +305,9 @@ impl AccessTokenProvider for FakeTokenProvider {
 ///    - Well-known ADC path: `~/.config/gcloud/application_default_credentials.json`
 ///      (populated by `gcloud auth application-default login`)
 pub async fn get_token(scopes: &[&str]) -> anyhow::Result<String> {
+    if let Some(profile) = crate::profile::active() {
+        return Ok(crate::helpers::read::profile_token(&profile.account).await?);
+    }
     // 0. Direct token from env var (highest priority, bypasses all credential loading)
     if let Ok(token) = std::env::var("GOOGLE_WORKSPACE_CLI_TOKEN") {
         if !token.is_empty() {
@@ -475,6 +485,10 @@ async fn load_credentials(
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => return Err(encrypted_error()),
+    }
+
+    if crate::profile::active().is_some() {
+        anyhow::bail!("Selected profile requires encrypted credentials.");
     }
 
     // 3. Plaintext credentials at default path (AuthorizedUser)

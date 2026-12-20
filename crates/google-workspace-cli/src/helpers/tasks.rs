@@ -42,10 +42,7 @@ impl Helper for TasksHelper {
                     .value_parser(clap::value_parser!(u32).range(1..))
                     .help("Limit each HTTP request including Discovery and response body to this many seconds"))
                 .arg(
-                    Arg::new("account")
-                        .long("account")
-                        .value_name("EMAIL")
-                        .required(true)
+                    crate::profile::account_arg(true)
                         .help("Expected verified Google email address"),
                 )
                 .arg(

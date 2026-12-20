@@ -73,12 +73,7 @@ pub(super) fn freebusy_command() -> Command {
 
 pub(super) fn verified_command(name: &'static str) -> Command {
     Command::new(name)
-        .arg(
-            Arg::new("account")
-                .long("account")
-                .required(true)
-                .value_name("EMAIL"),
-        )
+        .arg(crate::profile::account_arg(true))
         .arg(
             Arg::new("non-interactive")
                 .long("non-interactive")

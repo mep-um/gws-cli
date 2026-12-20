@@ -29,6 +29,9 @@ categories = ["command-line-utilities", "web-programming"]
 name = "gws"
 path = "src/main.rs"
 
+[features]
+require-profile = []
+
 [dependencies]
 google-workspace = { version = "0.22.5", path = "../google-workspace" }
 tempfile = "3"
