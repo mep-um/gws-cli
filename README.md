@@ -327,6 +327,7 @@ gws drive --help      # shows +upload …
 | `calendar` | `+insert` | Create a new event |
 | `calendar` | `+agenda` | Show upcoming events (uses Google account timezone; override with `--timezone`) |
 | `script` | `+push` | Replace all files in an Apps Script project with local files |
+| `tasks` | `+open` | Read open tasks across lists for a verified account |
 | `workflow` | `+standup-report` | Today's meetings + open tasks as a standup summary |
 | `workflow` | `+meeting-prep` | Prepare for your next meeting: agenda, attendees, and linked docs |
 | `workflow` | `+email-to-task` | Convert a Gmail message into a Google Tasks entry |
@@ -362,6 +363,39 @@ gws workflow +standup-report
 # Show today's agenda in a specific timezone
 gws calendar +agenda --today --timezone America/New_York
 ```
+
+#### Read open Google Tasks
+
+```bash
+gws tasks +open --account reader@example.invalid
+gws tasks +open --account reader@example.invalid --list LIST_ID
+gws tasks +open --account reader@example.invalid --dry-run
+```
+
+Use a user access token or authorized-user credentials with
+`openid`, `https://www.googleapis.com/auth/userinfo.email` and
+`https://www.googleapis.com/auth/tasks.readonly` (or the full Tasks scope).
+The helper checks the verified Google UserInfo email against `--account`
+before reading any lists. Matching ignores case and preserves dots and
+aliases. The flag checks the active credentials and never switches accounts.
+Service account files are unsupported.
+
+The helper refreshes user credentials in memory once per invocation and
+uses the same token for all pages. It leaves saved keys, credentials and
+token caches untouched. A rejected token stops further requests. Normal
+Discovery startup still applies, including for `--dry-run`, which prints the
+request plan without loading credentials or contacting UserInfo or Tasks.
+
+By default the helper reads every list and requests assigned tasks too.
+`--list` skips list discovery and reads one ID. JSON groups open tasks by
+list and excludes completed, hidden and deleted tasks. Only
+`"status": "complete"` (exit 0) establishes an empty result. On exit 1,
+`partial` or `blocked` reports include available results and reasons for
+`partial` or `unread` lists. A `discoveryError` means more lists may exist.
+An authentication or identity failure returns `authError` (exit 2) before
+the first Tasks request. Non-JSON formats and configured Model Armor
+templates are rejected (exit 3) to preserve status and avoid sending task
+data through a separate authentication flow.
 
 ### Model Armor (Response Sanitization)
 

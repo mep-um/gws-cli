@@ -529,7 +529,7 @@ pub fn load_encrypted() -> anyhow::Result<String> {
     preview_credentials(&encrypted_credentials_path())
 }
 
-fn preview_credentials(path: &std::path::Path) -> anyhow::Result<String> {
+pub(crate) fn preview_credentials(path: &std::path::Path) -> anyhow::Result<String> {
     Ok(load_with_cache(path, &OnceLock::new())?.content)
 }
 
