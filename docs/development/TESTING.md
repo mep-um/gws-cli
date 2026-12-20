@@ -147,6 +147,13 @@ and a discovery failure leaves the set of lists unknown. A valid list ID
 must remain visible even when its title is missing. Compare credentials,
 keys and both caches before and after refresh, verification and page failures.
 
+Use [multipart fixtures](../../crates/google-workspace-cli/src/helpers/tasks/batch.rs)
+to check reordered, duplicate, missing and malformed response parts.
+For HTTP 429, check exactly which lists enter each retry, how long the
+client waits and what happens when the retry budget runs out. Include a
+rejected token alongside a throttled part. No further request should start
+after rejection.
+
 For CLI checks, seed a disposable Discovery cache with a synthetic Tasks
 document and block external connections. Check help, account and list
 validation, the all-list and single-list dry runs and an existing raw method.
@@ -214,9 +221,23 @@ and failures.
 
 ### Timing Tasks reads
 
+Set `GOOGLE_WORKSPACE_CLI_LOG=gws::tasks::timing=debug` for the child
+process. Record elapsed milliseconds for CLI Discovery, credential loading,
+token refresh, identity verification, list discovery and task retrieval.
+Only executed stages emit a timing. Keep the first invocation separate from
+repeat runs. Record any interactive prompt and the time spent waiting for
+it separately when known. Credential loading includes any wait for the
+native store. A slow credential stage alone cannot identify the cause.
+
+Measure whole-process elapsed time as well. A dry run with a fresh isolated
+cache can measure Discovery before using the saved account. Confirm that the
+cache stays unchanged between subsequent reads and that timing output stays
+on stderr. Keep only the stage names and durations from the diagnostic stream.
+
 For an approved live comparison, time the checkout binary from process
-start through exit. Measure the first `tasks +open` run with an empty
-Discovery cache separately. Then reuse that cache and compare a full read
+start through exit. If measuring a first read with an empty Discovery
+cache, use a separate isolated profile directory for that sample.
+With a populated cache, compare a full read
 with sequential `--list` invocations for the same lists. Repeat the full
 read and compare the list IDs and open task IDs grouped by list in memory.
 Report individual wall-clock samples for complete reads with matching

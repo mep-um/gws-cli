@@ -64,7 +64,15 @@ credential loading, identity verification and task retrieval.
 
 The helper verifies the expected account before accessing Tasks. It follows
 continuation tokens for [list discovery](https://developers.google.com/workspace/tasks/reference/rest/v1/tasklists/list)
-and independently for each list's tasks. A read scoped to one list does
-not establish anything about other lists. See the
+and independently for each list's tasks. A single list uses direct GETs.
+For multiple lists the [batch reader](../../crates/google-workspace-cli/src/helpers/tasks/batch.rs)
+groups up to 50 first-page GETs in a multipart POST to the Tasks API.
+Continuation pages use direct GETs. The same verified token and quota
+project apply throughout task retrieval.
+
+The reader checks the outer HTTP result and each response part separately.
+It matches Content-IDs to the original list order and retries throttled
+parts using the [shared retry policy](../../crates/google-workspace/src/client.rs).
+A read scoped to one list does not establish anything about other lists. See the
 [decisions](decisions/README.md) for the limits of a complete result and
 the differences between this read and ordinary token storage.

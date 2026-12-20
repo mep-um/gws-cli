@@ -54,3 +54,18 @@ scope can establish that there are no open tasks. The helper requests
 assigned tasks explicitly because
 [tasks.list](https://developers.google.com/workspace/tasks/reference/rest/v1/tasks/list)
 omits them by default.
+
+## Batch initial task pages across lists
+
+The [comparison](../experiments/tasks.md#comparing-reads-across-lists)
+favored HTTP batching over sequential and concurrent reads for the
+tested workload. Group the independent first-page requests after
+identity verification and list discovery. Keep a direct GET for a
+single list and for each continuation, which depends on a cursor from
+the previous page.
+
+Treat a batch as a collection of independent results. An HTTP success
+for the outer request says nothing about individual lists. Match each
+response to its list by Content-ID. Retry rate-limited parts without
+replaying successful siblings. Preserve usable data and mark any missing
+or ambiguous result incomplete. A rejected token stops new requests.

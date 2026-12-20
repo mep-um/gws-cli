@@ -6,6 +6,13 @@ Some proxy-routed Google requests have been reported as slow. Available
 observations do not isolate proxy, connection, token, or API time, and do not
 identify a cause.
 
+## Repeated Keychain prompts can delay reads
+
+On macOS, repeated reads with the same executable can prompt for
+Keychain access. In two observed runs, loading the saved sign-in took
+longer than all Google requests combined. An interactive prompt can
+also leave an unattended read waiting for a response.
+
 ## A saved sign-in may not be available to a reader
 
 An experimental reader stopped before listing tasks and initially returned an
