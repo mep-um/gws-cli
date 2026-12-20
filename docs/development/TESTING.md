@@ -147,7 +147,7 @@ and a discovery failure leaves the set of lists unknown. A valid list ID
 must remain visible even when its title is missing. Compare credentials,
 keys and both caches before and after refresh, verification and page failures.
 
-Use [multipart fixtures](../../crates/google-workspace-cli/src/helpers/tasks/batch.rs)
+Use [multipart fixtures](../../crates/google-workspace-cli/src/helpers/read/batch.rs)
 to check reordered, duplicate, missing and malformed response parts.
 For HTTP 429, check exactly which lists enter each retry, how long the
 client waits and what happens when the retry budget runs out. Include a
@@ -177,6 +177,33 @@ CONNECT and then stalls. Observe an actual CONNECT, a Discovery error
 near the requested deadline and an unchanged truncated entry after the
 failed fetch. With an empty profile, `workflow +standup-report --dry-run`
 must succeed offline both with and without `--account reader@example.invalid`.
+
+## Workspace search and Calendar changes
+
+Use the isolated workspace suite above. The search fixtures exercise
+message order, nested Docs tabs, shortcut keys and Sheets cell addresses.
+Calendar fixtures check the requests sent as well as the final report.
+An unchanged event needs no write. A failed precondition or a lost response
+must never cause a second write. Checkpoint tests must show that partial
+reads leave the caller without a replacement checkpoint.
+
+Run the README workflow previews with an empty profile and external
+networking blocked. Check invalid inputs the same way. Exercise both debug
+and release binaries. A missing search option used to distinguish
+`+freebusy` from `+search` behaved differently in optimized builds. Confirm
+the availability preview names `freeBusy.query` in both builds.
+
+For raw pagination,
+use a loopback server that repeats a cursor. Parse each stdout line as a
+page and check for a nonzero exit and a diagnostic on stderr.
+
+For an approved live search, follow the native checks below first. Record
+the build, selected services, result limits and content scope. Enable
+`GOOGLE_WORKSPACE_CLI_LOG=gws::read::timing=debug` and separate credential
+time from service time. A stage can finish without sending a request
+after an earlier failure. Check service status and successful content
+reads before interpreting timings. Keep queries, IDs, account details,
+checkpoints and real results out of test records.
 
 ## Native and live evidence
 

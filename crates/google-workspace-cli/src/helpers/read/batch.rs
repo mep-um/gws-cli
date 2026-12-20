@@ -12,16 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! First-page requests for verified multi-list reads.
+//! Correlated multipart GETs with a shared envelope and part retry budget.
 
 use super::*;
 use std::fmt::Write;
 
-pub(super) const BATCH: &str = "https://tasks.googleapis.com/batch";
-pub(super) const BATCH_SIZE: usize = 50;
-pub(super) type Envelope = Result<(String, Vec<u8>), Failure>;
+pub(in crate::helpers) const BATCH_SIZE: usize = 50;
+pub(in crate::helpers) type Envelope = Result<(String, Vec<u8>), Failure>;
 
-pub(super) enum Failure {
+pub(in crate::helpers) enum Failure {
     Stop(&'static str),
     Retry(&'static str, Option<String>),
 }
@@ -40,25 +39,17 @@ struct Batch {
 }
 
 impl<T: Transport> Session<'_, T> {
-    pub(super) async fn read_lists(&mut self, lists: &mut [Value]) {
-        if let [list] = lists {
-            self.read_list(list, None).await;
-            return;
-        }
-        for chunk in lists.chunks_mut(BATCH_SIZE) {
-            let responses = self.batch_pages(chunk).await;
-            for (list, first) in chunk.iter_mut().zip(responses) {
-                self.read_list(list, Some(first)).await;
-            }
-        }
-    }
-
-    async fn batch_pages(&mut self, lists: &[Value]) -> Vec<Response> {
+    pub(in crate::helpers) async fn batch_pages(
+        &mut self,
+        endpoint: &str,
+        count: usize,
+        build: impl Fn(&Self, usize) -> Result<RequestBuilder, &'static str> + Sync,
+    ) -> Vec<Response> {
         if let Some(reason) = self.stop_reason {
-            return vec![Err(reason); lists.len()];
+            return vec![Err(reason); count];
         }
-        let mut pages = vec![Err(MALFORMED); lists.len()];
-        let mut pending: Vec<_> = (0..lists.len()).collect();
+        let mut pages = vec![Err(MALFORMED); count];
+        let mut pending: Vec<_> = (0..count).collect();
         for attempt in 0..=client::MAX_RETRIES {
             // Content-IDs are local to this envelope. Map them back to the
             // original list order before selecting any parts for another try.
@@ -66,7 +57,7 @@ impl<T: Transport> Session<'_, T> {
                 pages: parts,
                 delay,
                 unassigned,
-            } = match self.send_batch(lists, &pending, attempt).await {
+            } = match self.send_batch(endpoint, &build, &pending, attempt).await {
                 Ok(result) => result,
                 Err(Failure::Retry(_, after)) if attempt < client::MAX_RETRIES => {
                     let delay = client::compute_retry_delay(after.as_deref(), attempt);
@@ -109,19 +100,15 @@ impl<T: Transport> Session<'_, T> {
 
     async fn send_batch(
         &self,
-        lists: &[Value],
+        endpoint: &str,
+        build: &(impl Fn(&Self, usize) -> Result<RequestBuilder, &'static str> + Sync),
         pending: &[usize],
         attempt: u32,
     ) -> Result<Batch, Failure> {
         let boundary = format!("batch_{}", uuid::Uuid::new_v4().simple());
         let mut body = String::new();
         for (index, &original) in pending.iter().enumerate() {
-            let id = lists[original]["id"]
-                .as_str()
-                .filter(|id| valid_id(id))
-                .ok_or(MALFORMED)?;
-            let request = self
-                .page_request(Some(id))
+            let request = build(self, original)?
                 .build()
                 .map_err(|_| "invalid request")?;
             let url = request.url();
@@ -131,7 +118,7 @@ impl<T: Transport> Session<'_, T> {
         }
         write!(body, "--{boundary}--\r\n").unwrap();
         let request = self
-            .authorize(self.client.post(BATCH))
+            .authorize(self.client.post(endpoint))
             .header(
                 "Content-Type",
                 format!("multipart/mixed; boundary={boundary}"),
@@ -142,7 +129,7 @@ impl<T: Transport> Session<'_, T> {
     }
 }
 
-pub(super) fn check_envelope_status(status: u16) -> Result<(), &'static str> {
+pub(in crate::helpers) fn check_envelope_status(status: u16) -> Result<(), &'static str> {
     match status {
         200 => Ok(()),
         401 => Err(REJECTED),
@@ -193,6 +180,65 @@ fn parse_batch(
     count: usize,
     attempt: u32,
 ) -> Result<Batch, &'static str> {
+    parse_parts(content_type, bytes, count, attempt, parse_http)
+}
+
+// Writes use the same correlation rules, but never enter the read retry loop.
+impl<T: Transport> Session<'_, T> {
+    pub(in crate::helpers) async fn write_once(
+        &mut self,
+        endpoint: &str,
+        parts: &[String],
+    ) -> Vec<Response> {
+        let count = parts.len();
+        if let Some(reason) = self.stop_reason {
+            return vec![Err(reason); count];
+        }
+        let boundary = format!("batch_{}", uuid::Uuid::new_v4().simple());
+        let mut body = String::new();
+        for (index, part) in parts.iter().enumerate() {
+            write!(body,"--{boundary}\r\nContent-Type: application/http\r\nContent-ID: <item-{index}>\r\n\r\n{part}\r\n").unwrap();
+        }
+        write!(body, "--{boundary}--\r\n").unwrap();
+        let request = self
+            .authorize(self.client.post(endpoint))
+            .header(
+                "Content-Type",
+                format!("multipart/mixed; boundary={boundary}"),
+            )
+            .body(body);
+        let result = self
+            .transport
+            .batch(request)
+            .await
+            .and_then(|(content_type, bytes)| {
+                parse_parts(&content_type, &bytes, count, 0, parse_write).map_err(Failure::Stop)
+            });
+        match result {
+            Ok(batch) => {
+                if batch.unassigned == Some(REJECTED) || batch.pages.contains(&Err(REJECTED)) {
+                    self.stop_reason = Some(REJECTED)
+                }
+                self.batch_error = batch.unassigned;
+                batch.pages
+            }
+            Err(Failure::Stop(reason) | Failure::Retry(reason, _)) => {
+                if reason == REJECTED {
+                    self.stop_reason = Some(reason)
+                }
+                vec![Err(reason); count]
+            }
+        }
+    }
+}
+
+fn parse_parts(
+    content_type: &str,
+    bytes: &[u8],
+    count: usize,
+    attempt: u32,
+    parse: fn(&str) -> Response,
+) -> Result<Batch, &'static str> {
     let (media, params) = content_type.split_once(';').ok_or(MALFORMED)?;
     let (key, value) = params.trim().split_once('=').ok_or(MALFORMED)?;
     let boundary = value.trim_matches('"');
@@ -228,7 +274,7 @@ fn parse_batch(
         let (headers, http) = split_bytes(part, b"\r\n\r\n").unwrap_or_default();
         let headers = std::str::from_utf8(headers).unwrap_or_default();
         let (http, response) = match std::str::from_utf8(http) {
-            Ok(text) => (text, parse_http(text)),
+            Ok(text) => (text, parse(text)),
             Err(_) => {
                 // A corrupt body must not obscure a readable rejection status.
                 let line = split_bytes(http, b"\r\n")
@@ -277,7 +323,7 @@ fn parse_batch(
     })
 }
 
-fn parse_http(http: &str) -> Response {
+fn status_code(http: &str) -> Result<u16, &'static str> {
     let mut status = http
         .lines()
         .next()
@@ -294,7 +340,31 @@ fn parse_http(http: &str) -> Response {
     if !(100..=599).contains(&code) {
         return Err(MALFORMED);
     }
-    check_status(code)?;
+    Ok(code)
+}
+
+fn parse_write(http: &str) -> Response {
+    let code = status_code(http)?;
+    if code == 401 {
+        return Err(REJECTED);
+    }
+    let (_, body) = http.split_once("\r\n\r\n").ok_or(MALFORMED)?;
+    match code {
+        204 if body.trim().is_empty() => Ok(Value::Null),
+        200 | 201 => serde_json::from_str::<Value>(body)
+            .ok()
+            .filter(Value::is_object)
+            .ok_or(MALFORMED),
+        400 => Err("invalid request"),
+        410 => Err("resource gone"),
+        409 => Err("already exists"),
+        412 => Err("version conflict"),
+        _ => Err(check_status(code).unwrap_err()),
+    }
+}
+
+fn parse_http(http: &str) -> Response {
+    check_status(status_code(http)?)?;
     let (_, body) = http.split_once("\r\n\r\n").ok_or(MALFORMED)?;
     serde_json::from_str(body).map_err(|_| MALFORMED)
 }
@@ -302,10 +372,24 @@ fn parse_http(http: &str) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::helpers::tasks::BATCH;
+    use serde_json::json;
     use std::{collections::VecDeque, sync::Mutex};
 
     const TYPE: &str = "multipart/mixed; boundary=\"reply\"";
     const EMPTY: &str = r#"{"kind":"tasks#tasks"}"#;
+
+    #[test]
+    fn write_status_distinguishes_empty_success_from_invalid_json() {
+        assert_eq!(parse_write("HTTP/1.1 204 OK\r\n\r\n"), Ok(Value::Null));
+        assert_eq!(parse_write("HTTP/1.1 401 Unauthorized"), Err(REJECTED));
+        for code in [200, 201] {
+            assert_eq!(
+                parse_write(&format!("HTTP/1.1 {code} OK\r\n\r\nnull")),
+                Err(MALFORMED)
+            );
+        }
+    }
 
     fn reply(parts: &[(usize, u16, &str)]) -> Vec<u8> {
         let mut body = String::new();

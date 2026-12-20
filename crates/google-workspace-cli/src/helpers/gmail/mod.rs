@@ -1952,6 +1952,11 @@ TIPS:
             }
 
             if let Some(matches) = matches.subcommand_matches("+triage") {
+                if sanitize_config.template.is_some() {
+                    return Err(GwsError::Validation(
+                        "gmail +triage does not support Model Armor.".into(),
+                    ));
+                }
                 handle_triage(matches).await?;
                 return Ok(true);
             }

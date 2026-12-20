@@ -32,6 +32,11 @@ impl Helper for WorkflowHelper {
         mut cmd: Command,
         _doc: &crate::discovery::RestDescription,
     ) -> Command {
+        cmd = cmd
+            .subcommand(super::search::command())
+            .subcommand(super::changes::command())
+            .subcommand(super::search::freebusy_command());
+        cmd = cmd.subcommand(super::calendar::apply::command());
         cmd = cmd.subcommand(build_standup_report_cmd());
         cmd = cmd.subcommand(build_meeting_prep_cmd());
         cmd = cmd.subcommand(build_email_to_task_cmd());
@@ -47,6 +52,22 @@ impl Helper for WorkflowHelper {
         sanitize_config: &'a crate::helpers::modelarmor::SanitizeConfig,
     ) -> Pin<Box<dyn Future<Output = Result<bool, GwsError>> + Send + 'a>> {
         Box::pin(async move {
+            if let Some(m) = matches.subcommand_matches("+changes") {
+                super::changes::handle(m, sanitize_config).await?;
+                return Ok(true);
+            }
+            if let Some(m) = matches.subcommand_matches("+calendar-apply") {
+                super::calendar::apply::handle(m, sanitize_config).await?;
+                return Ok(true);
+            }
+            if let Some(m) = matches.subcommand_matches("+freebusy") {
+                super::search::freebusy(m, sanitize_config).await?;
+                return Ok(true);
+            }
+            if let Some(m) = matches.subcommand_matches("+search") {
+                super::search::handle(m, sanitize_config).await?;
+                return Ok(true);
+            }
             if let Some(m) = matches.subcommand_matches("+standup-report") {
                 if sanitize_config.template.is_some() {
                     return Err(GwsError::Validation(
@@ -301,7 +322,7 @@ fn standup_events(
 
 async fn handle_standup_report(matches: &ArgMatches) -> Result<(), GwsError> {
     let account = matches.get_one::<String>("account").map(String::as_str);
-    if account.is_some_and(|email| !super::tasks::valid_account(email)) {
+    if account.is_some_and(|email| !super::read::valid_account(email)) {
         return Err(GwsError::Validation(
             "Provide a valid --account email.".into(),
         ));
@@ -321,7 +342,7 @@ async fn handle_standup_report(matches: &ArgMatches) -> Result<(), GwsError> {
         println!("{plan}");
         return Ok(());
     }
-    let client = super::tasks::tasks_client(None)?;
+    let client = super::read::read_client(None)?;
     let (token, open_tasks) = super::tasks::standup_tasks(&client, account).await?;
     // A cached timezone may belong to a different account. A verified
     // report also needs Calendar authorization on this exact token.
@@ -735,6 +756,34 @@ mod tests {
     }
 
     // (test_epoch_to_rfc3339 removed — function replaced by timezone resolution)
+
+    #[tokio::test]
+    async fn freebusy_dry_run_dispatches_without_search_options() {
+        let doc = crate::discovery::RestDescription {
+            name: "workflow".into(),
+            ..Default::default()
+        };
+        let matches = crate::commands::build_cli(&doc)
+            .try_get_matches_from([
+                "gws",
+                "+freebusy",
+                "--account",
+                "reader@example.invalid",
+                "--calendar-id",
+                "primary",
+                "--date",
+                "2026-03-08",
+                "--timezone",
+                "America/New_York",
+                "--dry-run",
+            ])
+            .unwrap();
+        let config = crate::helpers::modelarmor::SanitizeConfig::default();
+        assert!(WorkflowHelper
+            .handle(&doc, &matches, &config)
+            .await
+            .unwrap());
+    }
 
     #[tokio::test]
     #[serial_test::serial]

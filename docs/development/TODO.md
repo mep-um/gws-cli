@@ -1,4 +1,4 @@
-# Open problems with Google Tasks
+# Open problems
 
 ## Request latency is not yet explained
 
@@ -37,3 +37,16 @@ received no usable result.
 During a [signed upgrade check](experiments/tasks.md#keychain-access-across-a-signed-upgrade)
 on macOS, Keychain prompted twice. An unattended read after an upgrade
 may block even when the previous build could read the same item.
+
+## Search results can miss content
+
+A Drive index search can miss text in a document or spreadsheet. A file
+name or metadata match can also appear when the requested text is absent
+from the body. A search limited to indexed candidates cannot establish
+that no other accessible file contains the text.
+
+## Permission changes can hide updates
+
+A change feed can cover different files after a user switches OAuth
+clients or grants different permissions to the same account. The account
+identity alone cannot establish that the visible set stayed the same.

@@ -194,6 +194,7 @@ async fn build_http_request(
 
     let mut all_query_params = input.query_params.clone();
     if let Some(pt) = page_token {
+        all_query_params.retain(|(key, _)| key != "pageToken");
         all_query_params.push(("pageToken".to_string(), pt.to_string()));
     }
     if !all_query_params.is_empty() {
@@ -238,6 +239,11 @@ async fn build_http_request(
     Ok(request)
 }
 
+/// The output stream already contains pages. Keep diagnostics off stdout.
+#[derive(Debug, thiserror::Error)]
+#[error("Incomplete pagination: invalid or repeated page token")]
+pub(crate) struct InvalidPageToken;
+
 /// Handle a JSON response: parse, sanitize via Model Armor, output, and check pagination.
 /// Returns `Ok(true)` if the pagination loop should continue.
 #[allow(clippy::too_many_arguments)]
@@ -249,6 +255,7 @@ async fn handle_json_response(
     output_format: &crate::formatter::OutputFormat,
     pages_fetched: &mut u32,
     page_token: &mut Option<String>,
+    seen: &mut HashSet<String>,
     capture_output: bool,
     captured: &mut Vec<Value>,
 ) -> Result<bool, GwsError> {
@@ -313,7 +320,16 @@ async fn handle_json_response(
 
         // Check for nextPageToken to continue pagination
         if pagination.page_all {
-            if let Some(next_token) = json_val.get("nextPageToken").and_then(|v| v.as_str()) {
+            if let Some(next) = json_val.get("nextPageToken") {
+                let next_token = next
+                    .as_str()
+                    .filter(|token| {
+                        !token.trim().is_empty()
+                            && !token.contains(char::is_control)
+                            && seen.insert(token.to_string())
+                    })
+                    .ok_or_else(|| GwsError::Other(InvalidPageToken.into()))?;
+
                 if *pages_fetched < pagination.page_limit {
                     *page_token = Some(next_token.to_string());
                     if pagination.page_delay_ms > 0 {
@@ -324,6 +340,10 @@ async fn handle_json_response(
                     }
                     return Ok(true); // continue paginating
                 }
+                eprintln!(
+                    "Warning: results truncated at --page-limit ({} pages).",
+                    pagination.page_limit
+                );
             }
         }
     } else {
@@ -436,8 +456,14 @@ pub async fn execute_method(
     let mut pages_fetched: u32 = 0;
     let mut captured_values = Vec::new();
 
+    let client = crate::client::build_client()?;
+    let mut seen = input
+        .query_params
+        .iter()
+        .filter(|(key, _)| key == "pageToken")
+        .map(|(_, v)| v.clone())
+        .collect();
     loop {
-        let client = crate::client::build_client()?;
         let request = build_http_request(
             &client,
             method,
@@ -503,6 +529,7 @@ pub async fn execute_method(
                 output_format,
                 &mut pages_fetched,
                 &mut page_token,
+                &mut seen,
                 capture_output,
                 &mut captured_values,
             )
@@ -2398,4 +2425,43 @@ async fn test_get_does_not_set_content_length_zero() {
         built.headers().get("Content-Length").is_none(),
         "GET with no body should not have Content-Length header"
     );
+}
+
+#[tokio::test]
+async fn pagination_rejects_cycles_and_respects_page_limit() {
+    let mut seen = HashSet::from(["initial".to_string()]);
+    for (cursor, limit, expected) in [
+        ("second", 10, Ok(true)),
+        ("initial", 10, Err(())),
+        ("second", 10, Err(())),
+        ("third", 1, Ok(false)),
+        ("", 10, Err(())),
+    ] {
+        let mut token = None;
+        let result = handle_json_response(
+            &serde_json::json!({"nextPageToken":cursor}).to_string(),
+            &PaginationConfig {
+                page_all: true,
+                page_delay_ms: 0,
+                page_limit: limit,
+            },
+            None,
+            &crate::helpers::modelarmor::SanitizeMode::Warn,
+            &crate::formatter::OutputFormat::default(),
+            &mut 0,
+            &mut token,
+            &mut seen,
+            true,
+            &mut vec![],
+        )
+        .await;
+        if let Err(error) = &result {
+            assert!(matches!(error, GwsError::Other(cause) if cause.is::<InvalidPageToken>()));
+        }
+        assert_eq!(result.map_err(|_| ()), expected);
+        assert_eq!(
+            token.as_deref(),
+            expected.ok().filter(|b| *b).map(|_| cursor)
+        );
+    }
 }
