@@ -1,0 +1,108 @@
+name: Fork checks
+
+on:
+  pull_request:
+    branches: [fork]
+    types: [opened, synchronize, reopened, edited]
+  push:
+    branches: [fork]
+
+permissions:
+  contents: read
+
+jobs:
+  policy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check for generated Google dependencies
+        shell: python
+        run: |
+          import json, subprocess
+          metadata = subprocess.check_output([
+              "cargo", "metadata", "--format-version=1", "--no-deps", "--locked", "--offline"
+          ])
+          for package in json.loads(metadata)["packages"]:
+              for dep in package["dependencies"]:
+                  if dep["name"].startswith("google-") and dep["source"] is not None:
+                      raise SystemExit("Use dynamic Discovery instead of generated google-* crates.")
+      - name: Require a new changeset with a release summary
+        if: github.event_name == 'pull_request'
+        shell: python
+        run: |
+          import re, subprocess
+
+          # Compare the tested merge commit with its base parent. Read blobs
+          # directly so a changeset cannot redirect the check through a symlink.
+          raw = subprocess.check_output([
+              "git", "diff", "--raw", "-z", "--no-abbrev", "--find-renames",
+              "--diff-filter=A", "HEAD^1", "HEAD", "--", ".changeset/"
+          ])
+          fields = iter(raw.split(b"\0")[:-1])
+          found = False
+          for entry, path in zip(fields, fields):
+              if not re.fullmatch(rb"\.changeset/[^/]+\.md", path) or path.lower() == b".changeset/readme.md":
+                  continue
+              _, mode, _, blob, _ = entry.split()
+              if mode not in (b"100644", b"100755"):
+                  raise SystemExit("Changesets must be regular Markdown files.")
+              text = subprocess.check_output(["git", "cat-file", "blob", blob]).decode().replace("\r\n", "\n")
+              if not re.fullmatch(
+                  r"""---[ \t]*\n[ \t]*(['"])@googleworkspace/cli\1:[ \t]+(patch|minor|major)[ \t]*\n"""
+                  r"---[ \t]*\n\s*\S.*", text, re.DOTALL
+              ):
+                  raise SystemExit("Use the changeset format in docs/CONTRIBUTING.md and include a summary.")
+              found = True
+          if not found:
+              raise SystemExit("Every PR needs a new .changeset/<name>.md file.")
+
+  rust:
+    name: ${{ matrix.check }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, check: workspace }
+          - { os: macos-latest, check: workspace }
+          # cargo-llvm-cov 0.8.4 cannot find Cargo 1.100's relocated test binaries.
+          - { os: ubuntu-latest, check: coverage, toolchain: '1.99.0' }
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7 # stable
+        with:
+          toolchain: ${{ matrix.toolchain || 'stable' }}
+          components: ${{ matrix.check == 'coverage' && 'llvm-tools-preview' || 'rustfmt, clippy' }}
+      - uses: taiki-e/install-action@a37010ded18ff788be4440302bd6830b1ae50d8b # cargo-llvm-cov
+        if: matrix.check == 'coverage'
+        with:
+          tool: cargo-llvm-cov
+      - run: cargo fetch --locked
+      - name: Check formatting
+        if: matrix.check == 'workspace'
+        run: bash scripts/fork-ci.sh cargo fmt --all -- --check
+      - name: Lint
+        if: matrix.check == 'workspace'
+        run: bash scripts/fork-ci.sh cargo clippy --workspace --locked --offline -- -D warnings
+      - name: Build
+        if: matrix.check == 'workspace'
+        run: bash scripts/fork-ci.sh cargo build --workspace --locked --offline
+      - name: Test
+        if: matrix.check == 'workspace'
+        run: bash scripts/fork-ci.sh cargo test --workspace --locked --offline
+      - name: Generate LCOV
+        if: matrix.check == 'coverage'
+        env:
+          RUSTUP_TOOLCHAIN: ${{ matrix.toolchain }}
+        run: bash scripts/fork-ci.sh cargo llvm-cov --workspace --all-features --locked --offline --lcov --output-path lcov.info
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: matrix.check == 'coverage'
+        with:
+          name: fork-coverage
+          path: lcov.info
+          if-no-files-found: error

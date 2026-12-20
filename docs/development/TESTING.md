@@ -3,6 +3,34 @@
 This guide separates checks already inherited from upstream from evidence that
 future Tasks work still needs. No new Tasks test results are claimed here.
 
+## Fork checks
+
+[Fork checks](../../.github/workflows/fork-checks.yml) runs on pull requests
+targeting `fork` and pushes to `fork`. Linux and macOS jobs check formatting,
+run strict Clippy, build the workspace and run the tests. The Linux coverage
+job runs the tests with instrumentation and uploads `lcov.info` as the
+`fork-coverage` artifact. It uses no Codecov token and sets no coverage
+threshold.
+
+Workspace checks use stable Rust. Only coverage uses Rust 1.99.0 because
+`cargo-llvm-cov` 0.8.4 ran the tests but could not find their binaries
+after [Cargo's layout change](https://doc.rust-lang.org/cargo/reference/build-cache.html)
+in 1.100. Remove the pin when coverage on stable produces a populated LCOV
+report for both crates.
+
+The runner downloads the toolchain and locked dependencies first. The
+[CI launcher](../../scripts/fork-ci.sh) then runs Cargo with a disposable
+home and offline dependencies. Leave the keyring backend variable unset.
+The test build forces file storage when obtaining keys and separately tests
+the default backend setting. The launcher allows loopback servers and
+restricts external connections with a network namespace on Linux and a
+sandbox profile on macOS.
+
+The policy job checks workspace dependencies for generated Google API
+crates. Every PR, including documentation changes, needs a new regular
+Markdown file in `.changeset/` with the package, release type and summary
+from the [contribution guide](../CONTRIBUTING.md).
+
 ## Inherited automated checks
 
 The inherited [CI workflow](../../.github/workflows/ci.yml) runs workspace

@@ -18,6 +18,7 @@ on:
   push:
     branches: [main]
   pull_request_target:
+    branches-ignore: [fork]
     types: [opened, synchronize, reopened]
   pull_request_review:
     types: [submitted]
@@ -107,6 +108,7 @@ jobs:
     name: Gemini Reviewed
     if: >-
       github.event_name == 'pull_request_review' &&
+      github.event.pull_request.base.ref != 'fork' &&
       github.event.review.user.login == 'gemini-code-assist[bot]'
     runs-on: ubuntu-latest
     steps:

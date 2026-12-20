@@ -24,7 +24,7 @@ permissions:
 jobs:
   cla-label:
     name: CLA Label
-    if: github.event.check_run.name == 'cla/google'
+    if: github.repository == 'googleworkspace/cli' && github.event.check_run.name == 'cla/google'
     runs-on: ubuntu-latest
     steps:
       - name: Update CLA label

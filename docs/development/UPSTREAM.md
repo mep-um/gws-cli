@@ -41,7 +41,12 @@ diff for fork-only material before opening a pull request. Follow the upstream
 These statuses are context for future work. Review current upstream history
 again before making an implementation decision.
 
-## Inherited workflow limits
+## Fork CI and inherited workflows
+
+Target `fork` explicitly in the fork repository when opening a PR. Check
+the [Fork checks](../../.github/workflows/fork-checks.yml) results on the
+current commit before merging. See [testing](TESTING.md) for the jobs and
+coverage artifact. A topic branch push alone does not run these checks.
 
 The inherited [CI workflow](../../.github/workflows/ci.yml) runs on pushes to
 `main` and pull requests targeting `main`. A push to `fork` does not run that
@@ -50,30 +55,25 @@ also leave some jobs out when the relevant source areas did not change.
 The [coverage](../../.github/workflows/coverage.yml) and
 [policy](../../.github/workflows/policy.yml) workflows also target `main`.
 
-When evaluating CI for `fork`, separate the [local workspace checks](TESTING.md)
-from the inherited skill verification and API smoke jobs. Skill verification
-generates skills from Discovery data. The smoke job uses CI credentials for
-live Drive, Gmail, Calendar and Slides requests. Changing the branch filter
-alone would also bring these jobs into scope.
+Keep the inherited skill verification and API smoke jobs out of fork CI.
+Skill verification uses Discovery data and the smoke job uses CI credentials
+for live Drive, Gmail, Calendar and Slides requests.
 
-On 2026-12-19, the fork's Actions permissions reported Actions enabled.
-GitHub listed zero registered workflows and zero runs, despite the eleven
-workflow files on `fork`. Check the runs for the exact commit before relying
-on CI as evidence.
+Before pushing an older topic branch, bring in the workflow guards from
+`fork`. The [skill-generation workflow](../../.github/workflows/generate-skills.yml)
+on older branches can contact Google and push generated files on a topic
+branch push. The guarded job runs only in the upstream repository.
+Review the default branch separately for scheduled and manual workflows.
 
-The inherited [skill-generation workflow](../../.github/workflows/generate-skills.yml)
-can run on a schedule, by manual dispatch or on pushes to branches other
-than `main`. It can contact Google for Discovery data and push generated
-files back to the branch.
 The separate [skills publication workflow](../../.github/workflows/publish-skills.yml)
 includes scheduled and manual publication to ClawHub.
 
 The inherited [changeset release workflow](../../.github/workflows/release-changesets.yml)
 is tied to `main` and manual dispatch. The
-[tag release workflow](../../.github/workflows/release.yml) builds on pull
-requests. A stable semantic-version tag also triggers GitHub release creation
-and publication to npm and crates.io. Pre-release tags skip the stable
-publication jobs.
+[tag release workflow](../../.github/workflows/release.yml) excludes pull
+requests targeting `fork`. A stable semantic-version tag triggers GitHub
+release creation and publication to npm and crates.io. Pre-release tags skip
+the stable publication jobs.
 
 The inherited package metadata still names the upstream project. The
 [npm installer](../../npm/install.js) downloads binaries from upstream
