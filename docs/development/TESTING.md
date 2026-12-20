@@ -172,14 +172,17 @@ and cleanup without recording the item's contents.
 Keep the temporary `HOME` for automated tests. For an approved native check,
 keep the user's normal `HOME` and isolate `GOOGLE_WORKSPACE_CLI_CONFIG_DIR`
 instead. Use a clean working directory without an inherited `.env` file.
+Set `GOOGLE_WORKSPACE_CLI_KEYRING_BACKEND=keyring` in the child process
+and check that `auth status` reports that backend.
 
 1. Prepare a synthetic encrypted profile with a recognizable test client ID,
    no refresh token and no file key. Give the child process a unique `USER`
    value so the [key lookup](../../crates/google-workspace-cli/src/credential_store.rs)
    targets a disposable account under the `gws-cli` service.
-2. With external connections blocked, run the checkout binary's `auth status`
-   and confirm that `encryption_valid` is false. Create the matching disposable
-   item with access for the intended executable. Confirm that the same command
+2. Verify in Keychain that the disposable item is absent. With external
+   connections blocked, run the checkout binary's `auth status` and confirm
+   that `encryption_valid` is false. Create a new item without overwriting an
+   existing one. Grant access to the intended executable. Confirm that the same command
    now reports valid encryption and the expected synthetic client ID.
 3. Remove only the disposable item. Verify its absence and repeat the negative
    check. Remove the temporary profile even if the positive check failed.
@@ -192,8 +195,12 @@ credential-store failures or predict access after an upgrade.
 
 ### Checking a live Tasks read
 
-Live Google requests require their own approval. Use the selected profile
-and the expected email supplied by the user. Isolate the Discovery cache,
+Live Google requests require their own approval. Use the normal macOS user
+and the expected email supplied by the user. Start with a clean child
+environment and no inherited `.env` file. Leave `GOOGLE_WORKSPACE_CLI_TOKEN`,
+`GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE` and `GOOGLE_APPLICATION_CREDENTIALS`
+unset. Verify that the isolated configuration points to the selected
+profile's `credentials.enc` and client configuration. Isolate the Discovery cache,
 block writes to the saved profile and check its file metadata before and
 after the read. Keep account identifiers and real responses out of test
 records.
@@ -211,8 +218,10 @@ For an approved live comparison, time the checkout binary from process
 start through exit. Measure the first `tasks +open` run with an empty
 Discovery cache separately. Then reuse that cache and compare a full read
 with sequential `--list` invocations for the same lists. Repeat the full
-read and compare the list IDs and open task IDs in memory. Report timings
-only for complete reads with matching results.
+read and compare the list IDs and open task IDs grouped by list in memory.
+Report individual wall-clock samples for complete reads with matching
+results. Network load and retries can affect the timings even when the
+results match.
 
 The full read discovers lists and verifies identity once. Separate reads
 start with known list IDs and verify identity for each process. This
