@@ -11,6 +11,7 @@ permissions:
 
 on:
   pull_request:
+    branches-ignore: [fork]
   push:
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+*'

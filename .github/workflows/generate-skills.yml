@@ -31,6 +31,7 @@ env:
 
 jobs:
   generate:
+    if: github.repository == 'googleworkspace/cli'
     name: Generate and commit skills
     runs-on: ubuntu-latest
     permissions:
