@@ -387,8 +387,30 @@ Discovery startup still applies, including for `--dry-run`, which prints the
 request plan without loading credentials or contacting UserInfo or Tasks.
 
 By default the helper reads every list and requests assigned tasks too.
-`--list` skips list discovery and reads one ID. JSON groups open tasks by
-list and excludes completed, hidden and deleted tasks. Only
+When it discovers two or more lists, it sends the first page GETs in
+multipart POSTs to `https://tasks.googleapis.com/batch`, up to 50 per batch.
+Each GET still counts toward quota. A single list and all later pages use
+individual GETs. `--list` skips list discovery and reads one ID.
+
+Within a batch, only parts returning HTTP 429 are retried, up to three
+times. The retry waits for the longest applicable delay, using numeric
+`Retry-After` seconds capped at 60 or a fallback of 1, 2 and 4 seconds.
+A missing or malformed part can hide a token rejection, so the helper
+stops further requests and reports incomplete results. If a part cannot
+be assigned to a list, the report includes `batchError` even when all
+expected pages were received. The helper does not switch to individual
+requests when a batch fails.
+
+To time a read, set `GOOGLE_WORKSPACE_CLI_LOG=gws::tasks::timing=debug`.
+The CLI writes elapsed milliseconds to stderr for each stage it runs.
+`discovery` covers CLI startup document loading, `credentials` includes
+saved key access, and `refresh` covers the token request. `userinfo`,
+`list_discovery` and `task_fetch` measure identity verification, list
+enumeration and reading task pages, including retries. The timing messages
+omit account, list and task data.
+
+JSON groups open tasks by list and excludes completed, hidden and
+deleted tasks. Only
 `"status": "complete"` (exit 0) establishes an empty result. On exit 1,
 `partial` or `blocked` reports include available results and reasons for
 `partial` or `unread` lists. A `discoveryError` means more lists may exist.

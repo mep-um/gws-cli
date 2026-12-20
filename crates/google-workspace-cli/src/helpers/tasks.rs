@@ -25,8 +25,22 @@ use std::{
     pin::Pin,
 };
 
+mod batch;
+
+pub(crate) async fn timed<F: Future>(stage: &'static str, operation: F) -> F::Output {
+    let start = std::time::Instant::now();
+    let result = operation.await;
+    log_timing(stage, start.elapsed());
+    result
+}
+
+pub(crate) fn log_timing(stage: &'static str, elapsed: std::time::Duration) {
+    tracing::debug!(target: "gws::tasks::timing", "tasks_timing stage={} elapsed_ms={}", stage, elapsed.as_millis());
+}
+
 const USERINFO: &str = "https://openidconnect.googleapis.com/v1/userinfo";
 const TASKS: &str = "https://tasks.googleapis.com/tasks/v1";
+const RATE_LIMITED: &str = "rate limited";
 const REJECTED: &str = "access token rejected";
 const MALFORMED: &str = "malformed response";
 
@@ -102,10 +116,14 @@ impl Helper for TasksHelper {
                     list.map(validate::encode_path_segment)
                         .unwrap_or_else(|| "{listId}".into())
                 )));
-                println!(
-                    "{}",
-                    json!({"dry_run":true,"method":"GET","requests":requests,"allPages":true})
-                );
+                let mut plan =
+                    json!({"dry_run":true,"method":"GET","requests":requests,"allPages":true});
+                if list.is_none() {
+                    plan["batch"] = json!({"method":"POST","url":batch::BATCH,
+                        "minimumLists":2,"maxParts":batch::BATCH_SIZE,
+                        "firstPageGet":requests.last(),"continuationMethod":"GET"});
+                }
+                println!("{plan}");
                 return Ok(true);
             }
             let client = client::client_builder()
@@ -158,11 +176,30 @@ type Response = Result<Value, &'static str>;
 // Tests inspect the actual request builders, without configurable endpoint overrides.
 trait Transport: Sync {
     fn send(&self, request: RequestBuilder, retry: bool) -> impl Future<Output = Response> + Send;
+    fn batch(&self, request: RequestBuilder) -> impl Future<Output = batch::Envelope> + Send;
 }
 
 struct Google;
 
 impl Transport for Google {
+    async fn batch(&self, request: RequestBuilder) -> batch::Envelope {
+        let request = request.try_clone().ok_or("invalid request")?;
+        let response = client::send_with_retry(|| request.try_clone().expect("buffered batch"))
+            .await
+            .map_err(|_| "request failed")?;
+        batch::check_envelope_status(response.status().as_u16())?;
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .ok_or(MALFORMED)?
+            .to_owned();
+        Ok((
+            content_type,
+            response.bytes().await.map_err(|_| MALFORMED)?.to_vec(),
+        ))
+    }
+
     async fn send(&self, request: RequestBuilder, retry: bool) -> Response {
         let response = if retry {
             // A malformed authorization header can leave an unusable builder.
@@ -183,7 +220,7 @@ fn check_status(status: u16) -> Result<(), &'static str> {
         401 => Err(REJECTED),
         403 => Err("access denied"),
         404 => Err("list not found"),
-        429 => Err("rate limited"),
+        429 => Err(RATE_LIMITED),
         _ => Err("unexpected HTTP status"),
     }
 }
@@ -203,15 +240,17 @@ async fn read(
             "Tasks read blocked. Invalid access token.".into(),
         ));
     }
-    let identity = transport
-        .send(client.get(USERINFO).bearer_auth(&token), true)
-        .await
-        .map_err(|_| {
-            GwsError::Auth(
-                "Tasks read blocked. Cannot verify identity. Check token validity and email scope."
-                    .into(),
-            )
-        })?;
+    let identity = timed(
+        "userinfo",
+        transport.send(client.get(USERINFO).bearer_auth(&token), true),
+    )
+    .await
+    .map_err(|_| {
+        GwsError::Auth(
+            "Tasks read blocked. Cannot verify identity. Check token validity and email scope."
+                .into(),
+        )
+    })?;
     if identity["email_verified"] != true
         || !identity["email"]
             .as_str()
@@ -222,57 +261,28 @@ async fn read(
         ));
     }
     let quota_project = auth::get_quota_project();
+    let mut session = Session {
+        client,
+        transport,
+        token: &token,
+        quota_project: quota_project.as_deref(),
+        stop_reason: None,
+        batch_error: None,
+    };
     let mut lists = Vec::new();
     let discovery_error = if let Some(id) = list {
         lists.push(json!({"id":id}));
         None
     } else {
-        pages(
-            client,
-            transport,
-            &token,
-            quota_project.as_deref(),
-            None,
-            &mut lists,
-        )
-        .await
-        .err()
-    };
-    let mut complete = discovery_error.is_none();
-    let mut rejected = discovery_error == Some(REJECTED);
-    let mut readable = false;
-    for entry in &mut lists {
-        let mut tasks = Vec::new();
-        let result = if rejected {
-            Err(REJECTED)
-        } else {
-            pages(
-                client,
-                transport,
-                &token,
-                quota_project.as_deref(),
-                entry["id"].as_str(),
-                &mut tasks,
-            )
+        timed("list_discovery", session.pages(None, None, &mut lists))
             .await
-        };
-        if let Err(reason) = result {
-            rejected = reason == REJECTED;
-            complete = false;
-            entry["status"] = json!(if tasks.is_empty() {
-                "unread"
-            } else {
-                "partial"
-            });
-            entry["reason"] = json!(reason);
-        } else {
-            entry["status"] = json!("complete");
-        }
-        if result.is_ok() || !tasks.is_empty() {
-            readable = true;
-            entry["tasks"] = Value::Array(tasks);
-        }
-    }
+            .err()
+    };
+    timed("task_fetch", session.read_lists(&mut lists)).await;
+    let complete = discovery_error.is_none()
+        && session.batch_error.is_none()
+        && lists.iter().all(|entry| entry["status"] == "complete");
+    let readable = lists.iter().any(|entry| entry.get("tasks").is_some());
     let status = if complete {
         "complete"
     } else if readable {
@@ -284,69 +294,124 @@ async fn read(
     if let Some(reason) = discovery_error {
         report["discoveryError"] = json!(reason);
     }
+    if let Some(reason) = session.batch_error {
+        report["batchError"] = json!(reason);
+    }
     Ok(report)
 }
 
-async fn pages(
-    client: &Client,
-    transport: &impl Transport,
-    token: &str,
-    quota_project: Option<&str>,
-    list: Option<&str>,
-    output: &mut Vec<Value>,
-) -> Result<(), &'static str> {
-    let (url, kind) = match list {
-        Some(id) => (
-            format!("{TASKS}/lists/{}/tasks", validate::encode_path_segment(id)),
-            "tasks#tasks",
-        ),
-        None => (format!("{TASKS}/users/@me/lists"), "tasks#taskLists"),
-    };
-    let mut seen = HashSet::new();
-    let mut ids = HashMap::new();
-    let mut item_error = None;
-    let mut page = None;
-    loop {
-        let mut request = client.get(&url).bearer_auth(token);
-        if let Some(project) = quota_project {
+struct Session<'a, T> {
+    client: &'a Client,
+    transport: &'a T,
+    token: &'a str,
+    quota_project: Option<&'a str>,
+    stop_reason: Option<&'static str>,
+    batch_error: Option<&'static str>,
+}
+
+impl<T: Transport> Session<'_, T> {
+    fn authorize(&self, request: RequestBuilder) -> RequestBuilder {
+        let mut request = request.bearer_auth(self.token);
+        if let Some(project) = self.quota_project {
             request = request.header("x-goog-user-project", project);
         }
-        request = if list.is_some() {
-            request.query(&[
-                ("maxResults", "100"),
-                ("showAssigned", "true"),
-                ("showCompleted", "false"),
-            ])
+        request
+    }
+
+    fn page_request(&self, list: Option<&str>) -> RequestBuilder {
+        match list {
+            Some(id) => self
+                .client
+                .get(format!(
+                    "{TASKS}/lists/{}/tasks",
+                    validate::encode_path_segment(id)
+                ))
+                .query(&[
+                    ("maxResults", "100"),
+                    ("showAssigned", "true"),
+                    ("showCompleted", "false"),
+                ]),
+            None => self
+                .client
+                .get(format!("{TASKS}/users/@me/lists"))
+                .query(&[("maxResults", "1000")]),
+        }
+    }
+
+    async fn read_list(&mut self, entry: &mut Value, first: Option<Response>) {
+        let mut tasks = Vec::new();
+        let result = self.pages(entry["id"].as_str(), first, &mut tasks).await;
+        if let Err(reason) = result {
+            entry["status"] = json!(if tasks.is_empty() {
+                "unread"
+            } else {
+                "partial"
+            });
+            entry["reason"] = json!(reason);
         } else {
-            request.query(&[("maxResults", "1000")])
+            entry["status"] = json!("complete");
+        }
+        if result.is_ok() || !tasks.is_empty() {
+            entry["tasks"] = Value::Array(tasks);
+        }
+    }
+
+    async fn pages(
+        &mut self,
+        list: Option<&str>,
+        mut first: Option<Response>,
+        output: &mut Vec<Value>,
+    ) -> Result<(), &'static str> {
+        let kind = if list.is_some() {
+            "tasks#tasks"
+        } else {
+            "tasks#taskLists"
         };
-        if let Some(cursor) = page {
-            request = request.query(&[("pageToken", cursor)]);
-        }
-        let mut body = transport.send(request, true).await?;
-        if body["kind"] != kind || body.get("error").is_some() {
-            return Err(MALFORMED);
-        }
-        if let Some(items) = body.get_mut("items") {
-            for item in items.as_array_mut().ok_or(MALFORMED)? {
-                if let Err(reason) = collect_item(item, list.is_some(), &mut ids, output) {
-                    // Keep scanning valid siblings and pages. A later request failure
-                    // (especially a rejected token) takes precedence over this error.
-                    item_error.get_or_insert(reason);
+        let mut seen = HashSet::new();
+        let mut ids = HashMap::new();
+        let mut item_error = None;
+        let mut page = None;
+        loop {
+            let mut body = if let Some(response) = first.take() {
+                response?
+            } else {
+                if let Some(reason) = self.stop_reason {
+                    return Err(reason);
+                }
+                let mut request = self.authorize(self.page_request(list));
+                if let Some(cursor) = page {
+                    request = request.query(&[("pageToken", cursor)]);
+                }
+                let response = self.transport.send(request, true).await;
+                if matches!(response, Err(REJECTED)) {
+                    self.stop_reason = Some(REJECTED);
+                }
+                response?
+            };
+            if body["kind"] != kind || body.get("error").is_some() {
+                return Err(MALFORMED);
+            }
+            if let Some(items) = body.get_mut("items") {
+                for item in items.as_array_mut().ok_or(MALFORMED)? {
+                    if let Err(reason) = collect_item(item, list.is_some(), &mut ids, output) {
+                        // Keep scanning valid siblings and pages. A later request failure
+                        // (especially a rejected token) takes precedence over this error.
+                        item_error.get_or_insert(reason);
+                    }
                 }
             }
+            let Some(next) = body.get("nextPageToken") else {
+                return item_error.map_or(Ok(()), Err);
+            };
+            let next = next
+                .as_str()
+                .filter(|s| !s.trim().is_empty() && !s.contains(char::is_control))
+                .ok_or(MALFORMED)?;
+            if !seen.insert(next.to_owned()) {
+                return Err("repeated page token");
+            }
+            page = Some(next.to_owned());
         }
-        let Some(next) = body.get("nextPageToken") else {
-            return item_error.map_or(Ok(()), Err);
-        };
-        let next = next
-            .as_str()
-            .filter(|s| !s.trim().is_empty() && !s.contains(char::is_control))
-            .ok_or(MALFORMED)?;
-        if !seen.insert(next.to_owned()) {
-            return Err("repeated page token");
-        }
-        page = Some(next.to_owned());
     }
 }
 
@@ -407,6 +472,7 @@ mod tests {
     struct Mock {
         responses: Mutex<VecDeque<Response>>,
         urls: Mutex<Vec<String>>,
+        extra_part: bool,
     }
 
     impl Mock {
@@ -414,11 +480,36 @@ mod tests {
             Self {
                 responses: Mutex::new(responses.into()),
                 urls: Mutex::default(),
+                extra_part: false,
             }
         }
     }
 
     impl Transport for Mock {
+        async fn batch(&self, request: RequestBuilder) -> batch::Envelope {
+            let req = request.build().unwrap();
+            assert_eq!(req.headers()["authorization"], "Bearer synthetic");
+            assert_eq!(req.headers()["x-goog-user-project"], "synthetic-project");
+            self.urls.lock().unwrap().push(req.url().to_string());
+            let body = std::str::from_utf8(req.body().unwrap().as_bytes().unwrap()).unwrap();
+            let mut responses = self.responses.lock().unwrap();
+            let mut parts = String::new();
+            for index in 0..body.matches("GET /tasks/v1/lists/").count() {
+                let (status, data) = match responses.pop_front().expect("unexpected part") {
+                    Ok(data) => (200, data),
+                    Err(REJECTED) => (401, Value::Null),
+                    Err("access denied") => (403, Value::Null),
+                    Err(reason) => panic!("unexpected part error: {reason}"),
+                };
+                parts.push_str(&format!("--test\r\nContent-Type: application/http\r\nContent-ID: <response-item-{index}>\r\n\r\nHTTP/1.1 {status} Status\r\n\r\n{data}\r\n"));
+            }
+            if self.extra_part {
+                parts.push_str("--test\r\ninvalid part\r\n");
+            }
+            parts.push_str("--test--\r\n");
+            Ok(("multipart/mixed; boundary=test".into(), parts.into_bytes()))
+        }
+
         async fn send(&self, request: RequestBuilder, retry: bool) -> Response {
             let req = request.build().unwrap();
             if req.url().as_str().starts_with(TASKS) {
@@ -511,10 +602,10 @@ mod tests {
                 {"id":"2","title":"Deleted","status":"needsAction","deleted":true},
                 {"id":"3","title":"Hidden","status":"needsAction","hidden":true}
             ],"nextPageToken":"a&b"})),
+            Ok(json!({"kind":"tasks#tasks"})),
             Ok(
                 json!({"kind":"tasks#tasks","items":[{"id":"4","title":"Open","status":"needsAction","assignmentInfo":{}}]}),
             ),
-            Ok(json!({"kind":"tasks#tasks"})),
         ]);
         let report = read(&Client::new(), &mock, ACCOUNT, None).await.unwrap();
         assert_eq!(report["status"], "complete");
@@ -526,10 +617,76 @@ mod tests {
             USERINFO.to_string(),
             format!("{TASKS}/users/@me/lists?maxResults=1000"),
             format!("{TASKS}/users/@me/lists?maxResults=1000&pageToken=a%2Bb"),
-            format!("{TASKS}/lists/A%3D/tasks?maxResults=100&showAssigned=true&showCompleted=false"),
+            batch::BATCH.to_string(),
             format!("{TASKS}/lists/A%3D/tasks?maxResults=100&showAssigned=true&showCompleted=false&pageToken=a%26b"),
-            format!("{TASKS}/lists/B/tasks?maxResults=100&showAssigned=true&showCompleted=false"),
         ]);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn extra_unassigned_part_prevents_complete_report() {
+        let _quota = EnvVarGuard::set("GOOGLE_WORKSPACE_PROJECT_ID", "synthetic-project");
+        let _token = EnvVarGuard::set(TOKEN, "synthetic");
+        let mut mock = Mock::new(vec![
+            identity(),
+            Ok(
+                json!({"kind":"tasks#taskLists","items":[{"id":"A","title":"One"},{"id":"B","title":"Two"}]}),
+            ),
+            Ok(json!({"kind":"tasks#tasks"})),
+            Ok(json!({"kind":"tasks#tasks"})),
+        ]);
+        mock.extra_part = true;
+        let report = read(&Client::new(), &mock, ACCOUNT, None).await.unwrap();
+        assert_eq!(report["status"], "partial");
+        assert_eq!(report["batchError"], MALFORMED);
+        for list in report["lists"].as_array().unwrap() {
+            assert_eq!(list["status"], "complete");
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn scoped_read_only_requests_the_selected_lists_pages() {
+        let _quota = EnvVarGuard::set("GOOGLE_WORKSPACE_PROJECT_ID", "synthetic-project");
+        let _token = EnvVarGuard::set(TOKEN, "synthetic");
+        let mock = Mock::new(vec![
+            identity(),
+            Ok(json!({"kind":"tasks#tasks","nextPageToken":"a&b"})),
+            Ok(
+                json!({"kind":"tasks#tasks","items":[{"id":"T","title":"Task","status":"needsAction"}]}),
+            ),
+        ]);
+        let report = read(&Client::new(), &mock, ACCOUNT, Some("A="))
+            .await
+            .unwrap();
+        assert_eq!(report["status"], "complete");
+        assert_eq!(report["lists"][0]["tasks"][0]["id"], "T");
+        let first = format!(
+            "{TASKS}/lists/A%3D/tasks?maxResults=100&showAssigned=true&showCompleted=false"
+        );
+        assert_eq!(
+            *mock.urls.lock().unwrap(),
+            [
+                USERINFO.to_string(),
+                first.clone(),
+                format!("{first}&pageToken=a%26b")
+            ]
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn single_discovered_list_uses_get() {
+        let _quota = EnvVarGuard::set("GOOGLE_WORKSPACE_PROJECT_ID", "synthetic-project");
+        let _token = EnvVarGuard::set(TOKEN, "synthetic");
+        let mock = Mock::new(vec![
+            identity(),
+            Ok(json!({"kind":"tasks#taskLists","items":[{"id":"A","title":"Work"}]})),
+            Ok(json!({"kind":"tasks#tasks"})),
+        ]);
+        let report = read(&Client::new(), &mock, ACCOUNT, None).await.unwrap();
+        assert_eq!(report["status"], "complete");
+        assert!(mock.urls.lock().unwrap()[2].starts_with(&format!("{TASKS}/lists/A/tasks?")));
     }
 
     #[tokio::test]
@@ -572,7 +729,12 @@ mod tests {
         let _quota = EnvVarGuard::set("GOOGLE_WORKSPACE_PROJECT_ID", "synthetic-project");
         let _token = EnvVarGuard::set(TOKEN, "synthetic");
         let lists = json!({"kind":"tasks#taskLists","items":[{"id":"A","title":"First"},{"id":"B","title":"Next"}]});
-        let mock = Mock::new(vec![identity(), Ok(lists.clone()), Err(REJECTED)]);
+        let mock = Mock::new(vec![
+            identity(),
+            Ok(lists.clone()),
+            Err(REJECTED),
+            Err(REJECTED),
+        ]);
         let report = read(&client, &mock, ACCOUNT, None).await.unwrap();
         assert_eq!(report["status"], "blocked");
         assert_eq!(report["lists"][1]["status"], "unread");
@@ -582,7 +744,13 @@ mod tests {
         let report = read(&client, &mock, ACCOUNT, None).await.unwrap();
         assert_eq!(report["discoveryError"], REJECTED);
         assert_eq!(report["lists"][0]["reason"], REJECTED);
-        let mock = Mock::new(vec![identity(), Ok(first), Ok(lists), Err(REJECTED)]);
+        let mock = Mock::new(vec![
+            identity(),
+            Ok(first),
+            Ok(lists),
+            Err(REJECTED),
+            Err(REJECTED),
+        ]);
         let report = read(&client, &mock, ACCOUNT, None).await.unwrap();
         assert_eq!(report["discoveryError"], "duplicate item ID");
         let _bad = EnvVarGuard::set(TOKEN, "bad\nheader");
@@ -632,10 +800,11 @@ mod tests {
                 {"id":"1","title":"Duplicate","status":"needsAction"},
                 {"id":"2","title":"Two","status":"needsAction"}
             ],"nextPageToken":"more"})),
+            Ok(json!({"kind":"tasks#tasks","items":[null],"nextPageToken":"more"})),
+            Ok(json!({"kind":"tasks#tasks","nextPageToken":"blocked"})),
             Ok(
                 json!({"kind":"tasks#tasks","items":[{"id":"3","title":"Three","status":"needsAction"}]}),
             ),
-            Ok(json!({"kind":"tasks#tasks","items":[null],"nextPageToken":"more"})),
             Err(REJECTED),
         ]);
         let report = read(&Client::new(), &mock, ACCOUNT, None).await.unwrap();
@@ -738,8 +907,8 @@ mod tests {
             Ok(
                 json!({"kind":"tasks#tasks","items":[{"id":"1","title":"One","status":"needsAction"}],"nextPageToken":"more"}),
             ),
-            Err("task page failed"),
             Ok(json!({"kind":"tasks#tasks","nextPageToken":"again"})),
+            Err("task page failed"),
             Ok(json!({"kind":"tasks#tasks","nextPageToken":"again"})),
         ]);
         let report = read(&client, &mock, ACCOUNT, None).await.unwrap();
