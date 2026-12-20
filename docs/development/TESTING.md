@@ -205,6 +205,21 @@ token caches were created and the temporary profile was removed. This
 exercise covered a successful read. Synthetic tests cover partial results
 and failures.
 
+### Timing Tasks reads
+
+For an approved live comparison, time the checkout binary from process
+start through exit. Measure the first `tasks +open` run with an empty
+Discovery cache separately. Then reuse that cache and compare a full read
+with sequential `--list` invocations for the same lists. Repeat the full
+read and compare the list IDs and open task IDs in memory. Report timings
+only for complete reads with matching results.
+
+The full read discovers lists and verifies identity once. Separate reads
+start with known list IDs and verify identity for each process. This
+comparison measures the cost of those two ways of invoking the same
+binary. It cannot isolate the cost of token refresh or establish how
+an older binary would perform.
+
 ### Skill generation
 
 Generating skills can contact Google. The fork skips the automatic job
