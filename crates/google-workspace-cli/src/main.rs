@@ -146,6 +146,7 @@ async fn run() -> Result<(), GwsError> {
     let (api_name, version) = parse_service_and_version(&args, &first_arg)?;
 
     // For synthetic services (no Discovery doc), use an empty RestDescription
+    let discovery_start = std::time::Instant::now();
     let doc = if api_name == "workflow" {
         discovery::RestDescription {
             name: "workflow".to_string(),
@@ -158,6 +159,7 @@ async fn run() -> Result<(), GwsError> {
             .await
             .map_err(|e| GwsError::Discovery(format!("{e:#}")))?
     };
+    let discovery_elapsed = discovery_start.elapsed();
 
     // Build the dynamic command tree (all commands shown regardless of auth state)
     let cli = commands::build_cli(&doc);
@@ -177,6 +179,10 @@ async fn run() -> Result<(), GwsError> {
         }
         GwsError::Validation(e.to_string())
     })?;
+
+    if api_name == "tasks" && matches.subcommand_name() == Some("+open") {
+        helpers::tasks::log_timing("discovery", discovery_elapsed);
+    }
 
     // Resolve --format flag
     let output_format = match matches.get_one::<String>("format") {

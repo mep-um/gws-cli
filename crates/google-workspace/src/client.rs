@@ -18,7 +18,8 @@ use std::sync::OnceLock;
 
 use reqwest::header::{HeaderMap, HeaderValue};
 
-const MAX_RETRIES: u32 = 3;
+/// Retry budget for a rate-limited request, including individual batch parts.
+pub const MAX_RETRIES: u32 = 3;
 /// Maximum seconds to sleep on a 429 Retry-After header. Prevents a hostile
 /// or misconfigured server from hanging the process indefinitely.
 const MAX_RETRY_DELAY_SECS: u64 = 60;
@@ -108,7 +109,7 @@ pub async fn send_with_retry(
 /// Compute the retry delay from a Retry-After header value and attempt number.
 /// Falls back to exponential backoff (1, 2, 4s) when the header is absent or
 /// unparseable. Always caps the result at MAX_RETRY_DELAY_SECS.
-fn compute_retry_delay(header_value: Option<&str>, attempt: u32) -> u64 {
+pub fn compute_retry_delay(header_value: Option<&str>, attempt: u32) -> u64 {
     header_value
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(2u64.saturating_pow(attempt))

@@ -77,11 +77,14 @@ where
     }
     let file = std::env::var("GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE").ok();
     let dir = crate::auth_commands::config_dir();
-    let creds = load_credentials(
-        file.as_deref(),
-        &dir.join("credentials.enc"),
-        &dir.join("credentials.json"),
-        LoadMode::ReadOnly,
+    let creds = crate::helpers::tasks::timed(
+        "credentials",
+        load_credentials(
+            file.as_deref(),
+            &dir.join("credentials.enc"),
+            &dir.join("credentials.json"),
+            LoadMode::ReadOnly,
+        ),
     )
     .await
     .map_err(|_| {
@@ -95,12 +98,15 @@ where
             "Tasks read blocked. Use user credentials instead of a service account.".into(),
         ));
     };
-    send(refresh_request(
-        client,
-        &secret.client_id,
-        &secret.client_secret,
-        &secret.refresh_token,
-    ))
+    crate::helpers::tasks::timed(
+        "refresh",
+        send(refresh_request(
+            client,
+            &secret.client_id,
+            &secret.client_secret,
+            &secret.refresh_token,
+        )),
+    )
     .await
     .and_then(|value| serde_json::from_value::<TokenResponse>(value).ok())
     .filter(|response| {

@@ -1,10 +1,55 @@
 # Tasks experiment notes
 
-These observations and fixture reports came from earlier exploratory work.
-They are not results from this checkout and do not establish timeout values,
-causes, native access, or live-account behavior.
+## Comparing reads across lists
 
-## Reported timing observations
+An optimized prototype based on `2e14ae2` compared three ways to fetch
+open tasks after verifying one identity and discovering its lists.
+
+| Strategy | First page of each list |
+| --- | --- |
+| Sequential | Finish one list before starting the next. |
+| Concurrent | Read up to four lists at once. |
+| Batch | Send groups of up to 50 GET requests in a multipart POST. |
+
+The comparison used one executable and one isolated Discovery cache.
+After a separate batch preflight, three rounds rotated the starting
+strategy so each ran first once. Each timed read completed with the
+same list IDs and the same open task IDs within each list. Batching
+finished fastest in all three rounds. This small sample describes one
+workload. It cannot predict latency for other accounts or networks.
+
+An initial parser rejected a leading blank line before the first MIME
+boundary. A request with synthetic list IDs and no credentials reproduced
+the framing. The corrected parser accepts the optional leading CRLF.
+The failed read was excluded from timing comparisons.
+
+The successful batch preflight spent most of its time outside task
+retrieval. Its timing did not separate credential access, token refresh,
+identity verification and list discovery. See the
+[timing procedure](../TESTING.md#timing-tasks-reads) for how to measure
+these stages independently.
+
+## Timing the default batch reader
+
+At `611d3e6`, the optimized build passed a disposable Keychain check before
+two approved reads on macOS. A dry run populated an isolated Discovery cache. Both
+reads completed with matching list IDs and matching open task IDs within
+each list. The saved profile's file metadata stayed unchanged.
+
+In both reads, credential loading accounted for more than 90% of elapsed
+time. Interactive Keychain prompts were observed during verification.
+The credential timer includes file reads, native key access, decryption
+and parsing. It cannot count prompts or attribute time to individual
+dialogs. This result locates the delay for these reads only. Earlier
+proxy-related observations remain unexplained.
+
+## Earlier exploratory work
+
+The following observations and fixture reports predate this checkout.
+They do not establish timeout values, causes, native access or live-account
+behavior for this build.
+
+### Reported timing observations
 
 One proxy-routed environment showed successful Google requests taking 7–9
 seconds. The evidence did not separate time spent in the proxy, connection
@@ -21,7 +66,7 @@ an access token in each invocation. This needs confirmation with isolated
 fixtures and measurements that separate process startup, token work, and API
 requests.
 
-## Earlier fixture and snapshot experiments
+### Earlier fixture and snapshot experiments
 
 An earlier Python fixture reported 15 offline tests. It exercised one CLI
 subprocess per list, fixture-based list and task pagination, and continuation
