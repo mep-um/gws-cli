@@ -98,6 +98,22 @@ fn safety_checks_calendar_helper_and_mixed_workflow_before_writes() {
     assert!(!error.contains("private-example"));
     invoke(doc, &args, true);
 
+    let delete = json!({"name":"calendar","version":"v3","rootUrl":"http://127.0.0.1:0/",
+        "resources":{"events":{"methods":{"delete":{"id":"calendar.events.delete","httpMethod":"DELETE","path":"calendars/{calendarId}/events/{eventId}"}}}}});
+    let args = [
+        "calendar",
+        "events",
+        "delete",
+        "--params",
+        r#"{"calendarId":"primary","eventId":"sample","sendUpdates":"none"}"#,
+    ];
+    let error = invoke(delete.clone(), &args, false);
+    assert!(
+        error.contains("interactive approval for calendar.events.delete"),
+        "{error}"
+    );
+    invoke(delete, &args, true);
+
     let batch = r#"[{"op":"delete","id":"one","target":"single","sendUpdates":"none"},
         {"op":"delete","id":"two","target":"single","sendUpdates":"externalOnly"}]"#;
     let args = [
@@ -116,6 +132,7 @@ fn safety_checks_calendar_helper_and_mixed_workflow_before_writes() {
         error.contains("interactive approval for workflow +calendar-apply"),
         "{error}"
     );
+    assert!(error.contains("delete events that may have guests"));
     invoke(Value::Null, &args, true);
 }
 

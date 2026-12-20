@@ -287,9 +287,16 @@ The CLI checks every item before dispatching a batch. Only recognized
 additive edits such as inserting text or adding a sheet avoid approval.
 Creating a draft, moving a file to trash, updating a single cell and deleting
 a Tasks list remain available without an extra prompt. For Calendar, a new
-event without guests or automatic declines can omit notification flags. Use `"sendUpdates":"none"`
-on ordinary guest-free patches and deletions. Full event replacements require
-approval because they can remove existing guests.
+event without guests or automatic declines can omit notification flags. Use
+`"sendUpdates":"none"` on ordinary guest-free patches. Raw event deletions
+and full replacements always require approval because they can remove guests.
+
+With `workflow +calendar-apply`, a quiet deletion can proceed unattended
+only when preflight finds a single event with no guests and no indication
+of hidden or incomplete attendee data. Recurring events and individual
+instances require approval. A batch that sends updates asks once up front
+for both notifications and any deletions. Denying approval stops the entire
+batch before any writes.
 
 Review the command and target before typing the fresh code printed on the
 terminal. Approval applies to that invocation only. Redirecting stdin or
