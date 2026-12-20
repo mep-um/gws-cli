@@ -86,7 +86,7 @@ pub(super) fn read_client(timeout: Option<std::time::Duration>) -> Result<Client
     })
 }
 
-pub(super) fn valid_account(email: &str) -> bool {
+pub(crate) fn valid_account(email: &str) -> bool {
     let Some((local, domain)) = email.split_once('@') else {
         return false;
     };
@@ -222,10 +222,69 @@ pub(super) async fn verified_token_with_timing(
             "Provide a valid --account email.".into(),
         ));
     }
+    let acquire = || acquire_verified_token(client, transport, account, non_interactive, timing);
+    if let Some(profile) = crate::profile::active() {
+        if !account.eq_ignore_ascii_case(&profile.account) {
+            return Err(GwsError::Auth(
+                "Account does not match the selected profile.".into(),
+            ));
+        }
+        return profile.token.get_or_try_init(acquire).await.cloned();
+    }
+    acquire().await
+}
+
+async fn acquire_verified_token(
+    client: &Client,
+    transport: &impl Transport,
+    account: &str,
+    non_interactive: bool,
+    timing: Timing,
+) -> Result<String, GwsError> {
     let token = auth::read_only_token(client, non_interactive, timing, |request| async {
         transport.send(request, false).await
     })
     .await?;
+    verify_identity(client, transport, account, &token, timing).await?;
+    Ok(token)
+}
+
+// Long-running subscriptions must be able to refresh beyond the first token's lifetime.
+pub(crate) async fn renew_profile_token(
+    profile: &crate::profile::Profile,
+) -> Result<String, GwsError> {
+    acquire_verified_token(
+        &read_client(None)?,
+        &Google,
+        &profile.account,
+        false,
+        Timing::Workspace,
+    )
+    .await
+}
+
+pub(crate) async fn profile_token(account: &str) -> Result<String, GwsError> {
+    verified_token(&read_client(None)?, &Google, account, false).await
+}
+
+pub(crate) async fn verify_login(token: &str, account: &str) -> Result<(), GwsError> {
+    verify_identity(
+        &read_client(None)?,
+        &Google,
+        account,
+        token,
+        Timing::Workspace,
+    )
+    .await
+}
+
+async fn verify_identity(
+    client: &Client,
+    transport: &impl Transport,
+    account: &str,
+    token: &str,
+    timing: Timing,
+) -> Result<(), GwsError> {
     if !token.bytes().all(|b| b.is_ascii_graphic()) {
         return Err(GwsError::Auth(
             "Workspace read blocked. Invalid access token.".into(),
@@ -234,7 +293,7 @@ pub(super) async fn verified_token_with_timing(
     let identity = timing
         .timed(
             "userinfo",
-            transport.send(client.get(USERINFO).bearer_auth(&token), true),
+            transport.send(client.get(USERINFO).bearer_auth(token), true),
         )
         .await
         .map_err(|reason| {
@@ -264,7 +323,7 @@ pub(super) async fn verified_token_with_timing(
             "Workspace read blocked. Verified email does not match --account.".into(),
         ));
     }
-    Ok(token)
+    Ok(())
 }
 
 pub(super) struct Session<'a, T> {

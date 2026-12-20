@@ -178,6 +178,23 @@ fn read_refresh_token_from_cache(temp_path: &Path) -> Result<String, GwsError> {
     })
 }
 
+// Keep each OAuth flow's access and refresh tokens paired even if another
+// login is running in the same profile. The guard cleans up on every return.
+fn login_cache(config_dir: &Path) -> Result<(tempfile::TempDir, PathBuf), GwsError> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("login-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let dir = builder
+        .tempdir_in(config_dir)
+        .map_err(|e| GwsError::Auth(format!("Cannot create private login directory: {e}")))?;
+    let path = dir.path().join("credentials.tmp");
+    Ok((dir, path))
+}
+
 async fn login_with_yup_oauth(
     config_dir: &Path,
     client_id: &str,
@@ -193,41 +210,33 @@ async fn login_with_yup_oauth(
         ..Default::default()
     };
 
-    let temp_path = config_dir.join("credentials.tmp");
-    let _ = std::fs::remove_file(&temp_path);
+    let (_login_dir, temp_path) = login_cache(config_dir)?;
+    let auth = yup_oauth2::InstalledFlowAuthenticator::builder(
+        secret,
+        yup_oauth2::InstalledFlowReturnMethod::HTTPRedirect,
+    )
+    .with_storage(Box::new(crate::token_storage::EncryptedTokenStorage::new(
+        temp_path.clone(),
+    )))
+    .force_account_selection(true)
+    .flow_delegate(Box::new(CliFlowDelegate { login_hint: None }))
+    .build()
+    .await
+    .map_err(|e| GwsError::Auth(format!("Failed to build authenticator: {e}")))?;
 
-    let result = async {
-        let auth = yup_oauth2::InstalledFlowAuthenticator::builder(
-            secret,
-            yup_oauth2::InstalledFlowReturnMethod::HTTPRedirect,
-        )
-        .with_storage(Box::new(crate::token_storage::EncryptedTokenStorage::new(
-            temp_path.clone(),
-        )))
-        .force_account_selection(true)
-        .flow_delegate(Box::new(CliFlowDelegate { login_hint: None }))
-        .build()
+    let scope_refs: Vec<&str> = scopes.iter().map(|s| s.as_str()).collect();
+    let token = auth
+        .token(&scope_refs)
         .await
-        .map_err(|e| GwsError::Auth(format!("Failed to build authenticator: {e}")))?;
+        .map_err(|e| GwsError::Auth(format!("OAuth flow failed: {e}")))?;
 
-        let scope_refs: Vec<&str> = scopes.iter().map(|s| s.as_str()).collect();
-        let token = auth
-            .token(&scope_refs)
-            .await
-            .map_err(|e| GwsError::Auth(format!("OAuth flow failed: {e}")))?;
+    let access_token = token
+        .token()
+        .ok_or_else(|| GwsError::Auth("No access token returned".to_string()))?
+        .to_string();
+    let refresh_token = read_refresh_token_from_cache(&temp_path)?;
 
-        let access_token = token
-            .token()
-            .ok_or_else(|| GwsError::Auth("No access token returned".to_string()))?
-            .to_string();
-        let refresh_token = read_refresh_token_from_cache(&temp_path)?;
-
-        Ok((access_token, refresh_token))
-    }
-    .await;
-
-    let _ = std::fs::remove_file(&temp_path);
-    result
+    Ok((access_token, refresh_token))
 }
 
 /// Simple URL encoding
@@ -309,6 +318,9 @@ const READONLY_SCOPES: &[&str] = &[
 ];
 
 pub fn config_dir() -> PathBuf {
+    if let Some(profile) = crate::profile::active() {
+        return profile.dir.clone();
+    }
     if let Ok(dir) = std::env::var("GOOGLE_WORKSPACE_CLI_CONFIG_DIR") {
         return PathBuf::from(dir);
     }
@@ -452,6 +464,9 @@ pub async fn handle_auth_command(args: &[String]) -> Result<(), GwsError> {
 
             handle_login_inner(scope_mode, services_filter).await
         }
+        Some(("setup", _)) if crate::profile::active().is_some() => Err(GwsError::Validation(
+            "Named profiles require a local client_secret.json. Use auth login.".into(),
+        )),
         Some(("setup", sub_m)) => {
             // Collect remaining args and delegate to setup's own clap parser.
             let setup_args: Vec<String> = sub_m
@@ -638,12 +653,20 @@ async fn handle_login_inner(
         .map_err(|e| GwsError::Validation(format!("Failed to serialize credentials: {e}")))?;
 
     // Fetch the user's email from Google userinfo
-    let actual_email = fetch_userinfo_email(&access_token).await;
+    let actual_email = if let Some(profile) = crate::profile::active() {
+        crate::helpers::read::verify_login(&access_token, &profile.account).await?;
+        Some(profile.account.clone())
+    } else {
+        fetch_userinfo_email(&access_token).await
+    };
 
     // Save encrypted credentials
     let enc_path = credential_store::save_encrypted(&creds_str)
         .map_err(|e| GwsError::Auth(format!("Failed to encrypt credentials: {e}")))?;
 
+    if crate::profile::active().is_some() {
+        crate::timezone::invalidate_cache();
+    }
     let output = json!({
         "status": "success",
         "message": "Authentication successful. Encrypted credentials saved.",
@@ -680,6 +703,14 @@ async fn fetch_userinfo_email(access_token: &str) -> Option<String> {
         .map(|s| s.to_string())
 }
 
+fn inspect_credentials(path: &Path) -> anyhow::Result<String> {
+    if crate::profile::active().is_some() {
+        credential_store::preview_for_tasks(path, false)
+    } else {
+        credential_store::load_encrypted()
+    }
+}
+
 async fn handle_export(unmasked: bool) -> Result<(), GwsError> {
     let enc_path = credential_store::encrypted_credentials_path();
     if !enc_path.exists() {
@@ -688,7 +719,7 @@ async fn handle_export(unmasked: bool) -> Result<(), GwsError> {
         ));
     }
 
-    match credential_store::load_encrypted() {
+    match inspect_credentials(&enc_path) {
         Ok(contents) => {
             if unmasked {
                 println!("{contents}");
@@ -778,7 +809,7 @@ async fn resolve_scopes(
     // Interactive scope picker when running in a TTY
     if !cfg!(test) && std::io::IsTerminal::is_terminal(&std::io::stdin()) {
         // If we have a project_id, use discovery-based scope picker (rich templates)
-        if let Some(pid) = project_id {
+        if let Some(pid) = project_id.filter(|_| crate::profile::active().is_none()) {
             let enabled_apis = crate::setup::get_enabled_apis(pid);
             if !enabled_apis.is_empty() {
                 let api_ids: Vec<String> = enabled_apis;
@@ -1205,7 +1236,7 @@ async fn handle_status() -> Result<(), GwsError> {
     let token_cache = token_cache_path();
 
     let has_encrypted = enc_path.exists();
-    let has_plain = plain_path.exists();
+    let has_plain = crate::profile::active().is_none() && plain_path.exists();
     let has_token_cache = token_cache.exists();
 
     let auth_method = if has_encrypted || has_plain {
@@ -1290,7 +1321,7 @@ async fn handle_status() -> Result<(), GwsError> {
     if !cfg!(test) {
         let mut creds_json_str = None;
         if has_encrypted {
-            match credential_store::load_encrypted() {
+            match inspect_credentials(&enc_path) {
                 Ok(contents) => {
                     if let Ok(creds) = serde_json::from_str::<serde_json::Value>(&contents) {
                         if let Some(client_id) = creds.get("client_id").and_then(|v| v.as_str()) {
@@ -1375,7 +1406,14 @@ async fn handle_status() -> Result<(), GwsError> {
                                     output["token_valid"] = json!(true);
 
                                     // Get user info
-                                    if let Ok(user_resp) = http_client
+                                    if let Some(profile) = crate::profile::active() {
+                                        crate::helpers::read::verify_login(
+                                            access_token,
+                                            &profile.account,
+                                        )
+                                        .await?;
+                                        output["user"] = json!(profile.account);
+                                    } else if let Ok(user_resp) = http_client
                                         .get("https://www.googleapis.com/oauth2/v1/userinfo")
                                         .bearer_auth(access_token)
                                         .send()
@@ -1393,12 +1431,11 @@ async fn handle_status() -> Result<(), GwsError> {
                                     }
 
                                     // Get granted scopes via tokeninfo
-                                    let tokeninfo_url = format!(
-                                        "https://oauth2.googleapis.com/tokeninfo?access_token={}",
-                                        access_token
-                                    );
-                                    if let Ok(info_resp) =
-                                        http_client.get(&tokeninfo_url).send().await
+                                    if let Ok(info_resp) = http_client
+                                        .get("https://oauth2.googleapis.com/tokeninfo")
+                                        .query(&[("access_token", access_token)])
+                                        .send()
+                                        .await
                                     {
                                         if let Ok(info_json) =
                                             info_resp.json::<serde_json::Value>().await
@@ -1429,7 +1466,11 @@ async fn handle_status() -> Result<(), GwsError> {
         }
 
         // Show enabled APIs if we have a project_id
-        if let Some(pid) = output.get("project_id").and_then(|v| v.as_str()) {
+        if let Some(pid) = output
+            .get("project_id")
+            .and_then(|v| v.as_str())
+            .filter(|_| crate::profile::active().is_none())
+        {
             let enabled = crate::setup::get_enabled_apis(pid);
             if !enabled.is_empty() {
                 output["enabled_apis"] = json!(enabled);
@@ -2537,6 +2578,25 @@ mod tests {
     fn extract_authorization_code_rejects_missing_code() {
         let err = extract_authorization_code("GET /?state=abc HTTP/1.1").unwrap_err();
         assert!(err.to_string().contains("No authorization code"));
+    }
+
+    #[test]
+    fn overlapping_logins_keep_their_own_encrypted_refresh_tokens() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().canonicalize().unwrap();
+        let (first, a) = login_cache(&config).unwrap();
+        let (second, b) = login_cache(&config).unwrap();
+        for (path, token) in [(&a, "first"), (&b, "second")] {
+            let data = json!({"scope":{"refresh_token":token}}).to_string();
+            let encrypted = crate::credential_store::encrypt(data.as_bytes()).unwrap();
+            std::fs::write(path, encrypted).unwrap();
+        }
+        assert_eq!(read_refresh_token_from_cache(&a).unwrap(), "first");
+        drop(first);
+        assert!(!a.exists());
+        assert_eq!(read_refresh_token_from_cache(&b).unwrap(), "second");
+        drop(second);
+        assert!(!b.exists());
     }
 
     #[test]

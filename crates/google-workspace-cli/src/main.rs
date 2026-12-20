@@ -34,6 +34,7 @@ mod helpers;
 mod logging;
 mod oauth_config;
 mod output;
+mod profile;
 mod safety;
 mod schema;
 mod services;
@@ -48,12 +49,6 @@ use error::{print_error_json, GwsError};
 
 #[tokio::main]
 async fn main() {
-    // Load .env file if present (silently ignored if missing)
-    let _ = dotenvy::dotenv();
-
-    // Initialize structured logging (no-op if env vars are unset)
-    logging::init_logging();
-
     if let Err(err) = run().await {
         if let Some((report, code)) = helpers::read::incomplete_report(&err) {
             println!("{report:#}");
@@ -69,7 +64,12 @@ async fn main() {
 }
 
 async fn run() -> Result<(), GwsError> {
-    let args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<String> = std::env::args().collect();
+    profile::select(&mut args)?;
+    if profile::active().is_none() && !cfg!(feature = "require-profile") {
+        let _ = dotenvy::dotenv();
+    }
+    logging::init_logging();
 
     if args.len() < 2 {
         print_usage();
@@ -190,6 +190,16 @@ async fn run() -> Result<(), GwsError> {
         }
         GwsError::Validation(e.to_string())
     })?;
+
+    if let (Some(profile), Some((_, sub))) = (profile::active(), matches.subcommand()) {
+        if let Ok(Some(account)) = sub.try_get_one::<String>("account") {
+            if !profile.account.eq_ignore_ascii_case(account) {
+                return Err(GwsError::Validation(
+                    "--account does not match the selected profile.".into(),
+                ));
+            }
+        }
+    }
 
     if api_name == "tasks" && matches.subcommand_name() == Some("+open") {
         helpers::read::Timing::Tasks.log("discovery", discovery_elapsed);
@@ -516,6 +526,10 @@ fn print_usage() {
     println!("gws — Google Workspace CLI");
     println!();
     println!("USAGE:");
+    println!("    --profile NAME must precede the command when selecting a named profile.");
+    if cfg!(feature = "require-profile") {
+        println!("    This build requires --profile NAME for every command.");
+    }
     println!("    gws <service> <resource> [sub-resource] <method> [flags]");
     println!("    gws schema <service.resource.method> [--resolve-refs]");
     println!();

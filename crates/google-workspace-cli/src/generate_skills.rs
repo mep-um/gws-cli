@@ -980,6 +980,24 @@ mod tests {
     use clap::Command;
     use std::collections::HashSet;
 
+    #[cfg(not(feature = "require-profile"))]
+    #[test]
+    fn profile_literal_is_a_valid_skill_output_directory() {
+        let mut args = [
+            "gws",
+            "generate-skills",
+            "--output-dir",
+            "--profile",
+            "--filter",
+            "shared",
+        ]
+        .map(String::from)
+        .to_vec();
+        crate::profile::select(&mut args).unwrap();
+        assert_eq!(parse_output_dir(&args[2..]), "--profile");
+        assert_eq!(parse_filter(&args[2..]).as_deref(), Some("shared"));
+    }
+
     #[test]
     fn test_registry_references() {
         let personas: PersonaRegistry = toml::from_str(PERSONAS_TOML).expect("valid personas toml");

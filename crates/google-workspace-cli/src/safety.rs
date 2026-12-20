@@ -21,11 +21,13 @@ use std::{
     path::Path,
 };
 
-fn enabled(dir: &Path) -> Result<bool, GwsError> {
+pub(crate) fn enabled(dir: &Path) -> Result<bool, GwsError> {
     let path = dir.join("safety-policy");
     let invalid = || GwsError::Validation("Cannot read a valid standard safety-policy.".into());
     match fs::symlink_metadata(&path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound && crate::profile::active().is_none() => {
+            return Ok(false)
+        }
         Ok(meta) if meta.is_file() && meta.len() <= 10 => {}
         _ => return Err(invalid()),
     }

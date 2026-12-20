@@ -13,6 +13,8 @@
 // limitations under the License.
 
 //! Exercise real argument routing with a disposable config and cached Discovery.
+#![cfg(not(feature = "require-profile"))]
+
 use serde_json::{json, Value};
 use std::{fs, process::Command};
 

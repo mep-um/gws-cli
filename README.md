@@ -108,6 +108,53 @@ gws drive files list --params '{"pageSize": 100}' --page-all | jq -r '.files[].n
 
 The CLI supports multiple auth workflows so it works on your laptop, in CI, and on a server.
 
+### Named profiles in this fork
+
+Put `--profile NAME` or `--profile=NAME` first. A normal build keeps the
+authentication behavior below when you omit the flag. Build with
+`cargo build --release --features require-profile` to require a profile
+even when no profiles exist. Only top-level help and version work without one
+in that build.
+
+Create a private directory at `~/.config/gws-fork/NAME` for each account.
+Use ASCII letters, digits, underscores and hyphens, starting with a letter or
+digit. Match the directory name exactly and avoid names differing only by
+case. Use real directories throughout the path from your home directory.
+Place the following regular files in each directory.
+
+- `account` contains just the expected primary Google email address.
+- `safety-policy` contains just `standard`. See
+  [Workspace write safeguards](#optional-workspace-write-safeguards).
+- `client_secret.json` holds your desktop OAuth client for login. Follow
+  [manual OAuth setup](#manual-oauth-setup-google-cloud-console) and place
+  the downloaded file here. Named profiles skip gcloud and do not support
+  `auth setup`.
+
+The first two files may have one final newline. Both are required before
+running any profile command. For example, after preparing a profile named
+`work`, run these commands.
+
+```bash
+gws --profile work auth login
+gws --profile work auth status
+gws --profile work tasks +open
+gws --profile=work calendar +agenda
+```
+
+Login verifies the Google email before saving `credentials.enc`. Workspace
+requests use only that profile's encrypted user credentials. The CLI checks
+the verified UserInfo email before using a token, including when a subscription
+renews it. It ignores saved token caches and shares the verified token within
+a command. Helpers use the bound address for `--account` and reject a
+different address. Discovery and timezone caches stay in the profile.
+The OS keyring backend uses the existing shared encryption key.
+
+Named commands skip `.env`. Unset `GOOGLE_APPLICATION_CREDENTIALS` and
+the `GOOGLE_WORKSPACE_CLI_` variables `CONFIG_DIR`, `TOKEN`,
+`CREDENTIALS_FILE`, `CLIENT_ID` and `CLIENT_SECRET` before selecting a profile.
+Keep profile files, Discovery caches and the home directory trusted.
+Protect the output of `auth status` and `auth export` as sensitive data.
+
 ### Which setup should I use?
 
 | I have… | Use |
