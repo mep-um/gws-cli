@@ -11,25 +11,68 @@ according to its event and path filters. The actual workflow is authoritative
 for which jobs run on a given change. See [upstream maintenance](UPSTREAM.md)
 for the branch-trigger limitation.
 
-The inherited workspace checks include `cargo test --workspace --verbose`,
-`cargo fmt --all -- --check`, and `cargo clippy --workspace -- -D warnings`.
-These describe CI behavior and do not claim that a local run occurred.
-
 Existing unit tests cover the command builder, pagination defaults,
 authentication and credential storage. Read their setup before extending
 them, especially where tests change process environment or paths.
 
 ## Isolate local test runs
 
-Set `HOME` and `GOOGLE_WORKSPACE_CLI_CONFIG_DIR` to disposable directories
-in the test process. Clear credential and Application Default Credentials (ADC)
-overrides such as `GOOGLE_WORKSPACE_CLI_TOKEN`,
+If Rust is installed under the checkout's ignored `target/rust-tools/`
+directory, set `CARGO_HOME` to its `cargo` directory and `RUSTUP_HOME` to
+its `rustup` directory using absolute paths. Put `$CARGO_HOME/bin` first on
+the test process's `PATH`. Keep these settings local to that process.
+Removing the entire `target/` directory also removes this toolchain and cache.
+
+Start the test process with a clean environment. Give it a disposable
+`HOME`, a temporary directory for fixtures and an empty
+`GOOGLE_WORKSPACE_CLI_CONFIG_DIR` under that home. Use `.config/gws` as
+the relative path because [a configuration test](../../crates/google-workspace-cli/src/auth_commands.rs)
+checks the final directory name. Clear credential and Application Default
+Credentials (ADC) overrides such as `GOOGLE_WORKSPACE_CLI_TOKEN`,
 `GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE`, and
 `GOOGLE_APPLICATION_CREDENTIALS` so tests do not inherit a user's sign-in. The
 test build's [file backend](../../crates/google-workspace-cli/src/credential_store.rs)
 can write an encryption key. Some tests change the configuration override
 during the run, so isolating the home directory matters too. When invoking
 the CLI, check for inherited `.env` files. Even `--dry-run` can authenticate.
+
+With the locked dependencies already cached, run the following from the
+repository root inside the isolated environment.
+
+```sh
+cargo fmt --all -- --check
+cargo build --workspace --locked --offline
+cargo test --workspace --locked --offline
+cargo clippy --workspace --locked --offline -- -D warnings
+```
+
+Restrict outbound connections separately from Cargo's offline mode. Allow
+loopback for the [Gmail watch](../../crates/google-workspace-cli/src/helpers/gmail/watch.rs)
+and [Events subscription](../../crates/google-workspace-cli/src/helpers/events/subscribe.rs)
+tests, which start local HTTP servers. Check the results for both crates
+and the documentation tests. Inspect the disposable directories for files
+left behind, then remove only the test-owned state.
+
+## Baseline at `v0.22.5`
+
+At fork revision `fe4d468`, the Rust sources, manifests and lockfile matched
+upstream `705fb0ec`. On macOS arm64 with Rust 1.100.1, the isolated offline
+build and formatting checks passed. The checkout binary reported `gws 0.22.5`.
+All 82 library tests and 698 CLI tests passed with no ignored or filtered
+tests. Cargo discovered no documentation tests.
+
+Strict Clippy reported one `clippy::collapsible_match` error in
+[`process_file`](../../crates/google-workspace-cli/src/helpers/script.rs)
+at line 173. The file matched the upstream tag. Cargo separately warned about
+duplicate homepage and repository URLs in both manifests and unused CLI
+dependencies `hostname` and `sha2`. After the match guard change in
+`bb9f020`, formatting, strict Clippy, the build and all 780 tests passed.
+The manifest warnings remained.
+
+The [baseline authentication tests](https://github.com/googleworkspace/cli/blob/v0.22.5/crates/google-workspace-cli/src/auth.rs)
+include two cases that expect deletion of unreadable encrypted credentials.
+One also expects fallback to plaintext. See the
+[credential preservation proposal](proposals/credential-preservation.md).
 
 ## Synthetic Tasks coverage to add
 

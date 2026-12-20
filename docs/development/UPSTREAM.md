@@ -47,11 +47,26 @@ The inherited [CI workflow](../../.github/workflows/ci.yml) runs on pushes to
 `main` and pull requests targeting `main`. A push to `fork` does not run that
 workflow, and the target branch matters for pull-request CI. Its path filters
 also leave some jobs out when the relevant source areas did not change.
+The [coverage](../../.github/workflows/coverage.yml) and
+[policy](../../.github/workflows/policy.yml) workflows also target `main`.
+
+When evaluating CI for `fork`, separate the [local workspace checks](TESTING.md)
+from the inherited skill verification and API smoke jobs. Skill verification
+generates skills from Discovery data. The smoke job uses CI credentials for
+live Drive, Gmail, Calendar and Slides requests. Changing the branch filter
+alone would also bring these jobs into scope.
+
+On 2026-12-19, the fork's Actions permissions reported Actions enabled.
+GitHub listed zero registered workflows and zero runs, despite the eleven
+workflow files on `fork`. Check the runs for the exact commit before relying
+on CI as evidence.
 
 The inherited [skill-generation workflow](../../.github/workflows/generate-skills.yml)
 can run on a schedule, by manual dispatch or on pushes to branches other
 than `main`. It can contact Google for Discovery data and push generated
 files back to the branch.
+The separate [skills publication workflow](../../.github/workflows/publish-skills.yml)
+includes scheduled and manual publication to ClawHub.
 
 The inherited [changeset release workflow](../../.github/workflows/release-changesets.yml)
 is tied to `main` and manual dispatch. The
